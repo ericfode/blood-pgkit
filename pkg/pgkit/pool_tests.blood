@@ -1,0 +1,98 @@
+namespace pgkit.pool_tests
+
+priv const KILL_OTHERS: str = "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND backend_type = 'client backend'"
+
+priv fn pid(mut s: pgkit.Session) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    pgkit.fixture.one(s.query("SELECT pg_backend_pid()::text", [])?)
+}
+
+priv fn add(mut tx: pgkit.Session, amount: str) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let before = pgkit.fixture.one(tx.query("SELECT v::text FROM t", [])?)
+    let _ = tx.exec("UPDATE t SET v = v + $$1", [pg.Param.text(amount)])?
+    before
+}
+
+test "a pool reuses a good session, replaces a dead one and keeps to its size" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let p = pgkit.Pool.new(pgkit.fixture.target(server), .{ max_size: 1 })?
+        defer p.close()
+        let first = p.with { mut s => pid(mut s)? }?
+        assert p.with { mut s => pid(mut s)? }? == first
+        let _ = server.sql(KILL_OTHERS)?
+        assert p.with { mut s => pid(mut s)? }? != first
+        let lease = p.take()?
+        let full = is_full(mut p)
+        let begun = try lease.session.script("BEGIN")
+        p.give(move lease)
+        assert full && begun.is_ok()
+        assert p.stats().idle == 0
+        assert !is_full(mut p)
+        assert p.stats().idle == 1
+    }
+}
+
+priv fn is_full(mut p: pgkit.Pool) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match move (try p.lease()) {
+        .Err(e) => e is .Full,
+        .Ok(opened) => {
+            match move opened {
+                .Ok(lease) => p.give(move lease),
+                .Err(_) => (),
+            }
+            false
+        },
+    }
+}
+
+test "a refused order of commits is repeated until it holds" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let _ = server.sql("CREATE TABLE t(v int); INSERT INTO t VALUES (0)")?
+        let other = pgkit.open(pgkit.fixture.target(server))?
+        defer other.close()
+        let p = pgkit.Pool.new(pgkit.fixture.target(server), .{ max_size: 1 })?
+        defer p.close()
+        let runs: u64 = 0
+        let done = p.transact(.{ isolation: .Serializable }, pgkit.Retries.standard()?) { mut tx =>
+            runs += 1
+            let read = try tx.query("SELECT v FROM t", [])
+            if runs == 1 { let _ = try other.exec("UPDATE t SET v = v + 10", []) }
+            if read.is_ok() { try add(mut tx, "1") } else { .Err(pg.Error.Closed) }
+        }?
+        assert runs == 2
+        assert done is .Ok(.Committed(_))
+        assert pgkit.fixture.one(other.query("SELECT v::text FROM t", [])?) == "11"
+        let refused = p.transact(.{}, pgkit.Retries.standard()?) { mut tx =>
+            runs += 1
+            try tx.exec("SELECT 1/0", [])
+        }?
+        assert refused is .Err(.Server(_))
+        assert runs == 3
+    }
+}
+
+test "a line lost at COMMIT is settled, and the work is done exactly once" {
+    let state = std.sync.Shared.new_mutex<pgkit.fixture.Cut>(.Never)
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Host, pgkit.fixture.CutLine(state) } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let _ = server.sql("CREATE TABLE t(v int); INSERT INTO t VALUES (0)")?
+        let p = pgkit.Pool.new(pgkit.fixture.target(server), .{ max_size: 2 })?
+        defer p.close()
+        for (cut, want) in [(pgkit.fixture.Cut.AfterCommit, 1u64), (pgkit.fixture.Cut.BeforeCommit, 2u64)] {
+            state.with_mutex { mut c => c = cut }
+            let runs: u64 = 0
+            let done = p.transact(.{}, pgkit.Retries.standard()?) { mut tx =>
+                runs += 1
+                try add(mut tx, "1")
+            }?
+            assert done is .Ok(.Committed(_))
+            assert runs == want
+        }
+        assert server.sql("SELECT v FROM t")?.trim() == "2"
+    }
+}

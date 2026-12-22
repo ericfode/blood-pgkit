@@ -18,13 +18,15 @@ pub struct Target {
 pub linear struct Session {
     pub conn: pg.Conn
     priv history: str
+    priv socket: Option<i32>
+    priv trouble: str
 }
 
 pub fn open(target: Target) -> Session needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
-    let conn = dial(target)?
+    let (conn, socket) = dial(target)?
     let ready: Result<str, pg.Error> = try { .Ok(prepare(mut conn, target.limits)?) } catch { e => .Err(e) }
     match move ready {
-        .Ok(history) => Session { conn: move conn, history },
+        .Ok(history) => Session { conn: move conn, history, socket, trouble: "" },
         .Err(e) => {
             conn.close()
             fail e
@@ -38,32 +40,45 @@ pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll } {
 }
 
 pub fn Session.query(mut s: Session, sql: str, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    s.conn.query(sql, params, statement_id(sql), .Auto)?
+    s.noting(try s.conn.query(sql, params, statement_id(sql), .Auto))?
 }
 
 pub fn Session.exec(mut s: Session, sql: str, params: [pg.Param]) -> i64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    s.conn.exec(sql, params, statement_id(sql), .Auto)?
+    s.noting(try s.conn.exec(sql, params, statement_id(sql), .Auto))?
 }
 
 pub fn Session.script(mut s: Session, sql: str) -> Vec<pg.QueryResult> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    s.conn.simple_query(sql)?
+    s.noting(try s.conn.simple_query(sql))?
 }
 
 pub fn Session.is_usable(s: Session) -> bool { !s.conn.is_closed() && s.conn.tx_status() is .Idle }
 
 pub fn Session.history(s: Session) -> str { s.history.clone() }
 
+pub fn Session.trouble(s: Session) -> str { s.trouble.clone() }
+
+priv fn Session.noting<T>(mut s: Session, move result: Result<T, pg.Error>) -> T fails { pg.Error } {
+    match move result {
+        .Ok(value) => value,
+        .Err(e) => {
+            if e is .Server(told) { s.trouble = told.code.clone() }
+            fail e
+        },
+    }
+}
+
 priv fn statement_id(sql: str) -> u64 { std.num.max(std.hash.xxh64(sql, 0), 1) }
 
-priv fn dial(target: Target) -> pg.Conn needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+priv fn dial(target: Target) -> (pg.Conn, Option<i32>) needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
     match target.place {
-        .Tcp { host, port, sslmode } => pg.connect(config(target, host, port, sslmode))?,
+        .Tcp { host, port, sslmode } => (pg.connect(config(target, host, port, sslmode))?, .None),
         .Socket { dir, port } => {
             let path = "$dir/.s.PGSQL.${port.to_u64()}"
             let fd = try { std.sys.Unix.connect(path)? } catch {
                 std.sys.IoError { kind, .. } => fail pg.Error.Io("cannot connect to $path: $kind"),
             }
-            pg.connect_with_stream(config(target, "localhost", port, .Disable), pg.TcpTransport.new(move fd))?
+            let raw = fd.borrow().raw_fd()
+            (pg.connect_with_stream(config(target, "localhost", port, .Disable), pg.TcpTransport.new(move fd))?, .Some(raw))
         },
     }
 }

@@ -1,0 +1,132 @@
+namespace pgkit
+
+@derive(Eq, Show)
+pub enum Heard {
+    Nothing
+    Reread
+    Note { channel: str, payload: str }
+}
+
+pub linear struct Listener {
+    priv session: Option<Session>
+    priv target: Target
+    priv channels: Vec<str>
+    priv feed: pgkit.core.Feed
+    priv retry_at_ns: u64
+    priv pause_ms: u64
+    priv last_error: Option<pg.Error>
+}
+
+pub fn listen(move target: Target, move channels: Vec<str>) -> Listener {
+    Listener { session: .None, target: move target, channels: move channels, feed: pgkit.core.Feed.new(), retry_at_ns: 0, pause_ms: 0, last_error: .None }
+}
+
+pub fn Listener.next(mut l: Listener, wait_ms: u64) -> Heard needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        if !l.feed.is_listening() { l.reconnect() }
+        if hear(mut l) is .Some(heard) { break heard }
+        let now = std.sys.Clock.now()
+        if now >= until { break .Nothing }
+        l.rest(until - now)
+        continue
+    }
+}
+
+pub fn Listener.is_listening(l: Listener) -> bool { l.feed.is_listening() }
+
+pub fn Listener.last_error(l: Listener) -> Option<pg.Error> { l.last_error.clone() }
+
+pub fn Listener.close(move l: Listener) needs { std.sys.Net, std.sys.Poll } {
+    let Listener { session, .. } = move l
+    if move session is .Some(s) { s.close() }
+}
+
+priv const FIRST_PAUSE_MS: u64 = 50
+priv const LONGEST_PAUSE_MS: u64 = 5_000
+priv const TCP_REST_NS: u64 = 20_000_000
+
+priv fn Listener.reconnect(mut l: Listener) needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let now = std.sys.Clock.now()
+    if now < l.retry_at_ns { return }
+    let opened: Result<Session, pg.Error> = try subscribe(l.target, l.channels)
+    match move opened {
+        .Ok(session) => {
+            l.replace(.Some(move session))
+            l.feed.listening_confirmed()
+            l.pause_ms = 0
+        },
+        .Err(e) => {
+            l.last_error = .Some(e)
+            l.pause_ms = std.num.clamp(l.pause_ms * 2, FIRST_PAUSE_MS, LONGEST_PAUSE_MS)
+            l.retry_at_ns = now + l.pause_ms * 1_000_000
+        },
+    }
+}
+
+priv fn subscribe(target: Target, channels: Vec<str>) -> Session needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let session = open(target)?
+    let done: Result<(), pg.Error> = try {
+        for channel in channels { session.conn.listen(channel)? }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if done is .Err(e) {
+        session.close()
+        fail e.clone()
+    }
+    session
+}
+
+priv fn hear(mut l: Listener) -> Option<Heard> needs { std.sys.Net, std.sys.Poll } {
+    match move std.mem.replace(mut l.session, Option<Session>.None) {
+        .None => .None,
+        .Some(held) => {
+            let session = move held
+            l.feed.saw_drops(session.conn.dropped_notifications())
+            if l.feed.take_reread() {
+                l.replace(.Some(move session))
+                return .Some(.Reread)
+            }
+            let polled = try session.conn.poll_notification()
+            match move polled {
+                .Ok(note) => {
+                    l.replace(.Some(move session))
+                    if note is .Some(n) { .Some(.Note { channel: n.channel.clone(), payload: n.payload.clone() }) } else { .None }
+                },
+                .Err(e) => {
+                    session.close()
+                    l.last_error = .Some(e)
+                    l.feed.line_lost()
+                    .None
+                },
+            }
+        },
+    }
+}
+
+priv fn Listener.replace(mut l: Listener, move session: Option<Session>) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut l.session, move session)
+    if move old is .Some(s) { s.close() }
+}
+
+priv fn Listener.rest(mut l: Listener, left_ns: u64) needs { std.sys.Poll, std.sys.Clock } {
+    if !l.feed.is_listening() {
+        let now = std.sys.Clock.now()
+        let pause = if l.retry_at_ns > now { l.retry_at_ns - now } else { 0 }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(pause, left_ns)))
+        return
+    }
+    let fd: Option<i32> = if l.session is .Some(s) { s.socket } else { .None }
+    match fd {
+        .Some(raw) => { try { wait_readable(raw, left_ns)? } catch { std.sys.IoError { .. } => std.sys.Clock.sleep(std.time.nanos(std.num.min(left_ns, TCP_REST_NS))) } },
+        .None => std.sys.Clock.sleep(std.time.nanos(std.num.min(left_ns, TCP_REST_NS))),
+    }
+}
+
+priv fn wait_readable(raw: i32, left_ns: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(left_ns))?
+}

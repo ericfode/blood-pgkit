@@ -38,3 +38,19 @@ pub fn judge_status(status: XactStatus, same_history: bool) -> Settled {
 pub fn is_worth_repeating(code: str) -> bool { code == "40001" || code == "40P01" }
 
 priv fn leaves_doubt(code: str) -> bool { code == "08007" || code == "40003" }
+
+@derive(Copy, Eq, Show)
+pub enum Next { Finish, Replay, AskAgain, Report }
+
+pub fn after_failure(code: str, session_usable: bool) -> Next {
+    if !session_usable || is_worth_repeating(code) { .Replay } else { .Report }
+}
+
+pub fn after_settled(settled: Settled) -> Next {
+    match settled {
+        .Committed => .Finish,
+        .NotCommitted => .Replay,
+        .StillRunning => .AskAgain,
+        .CannotTell => .Report,
+    }
+}
