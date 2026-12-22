@@ -1,0 +1,31 @@
+namespace pgkit.core
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Feed {
+    priv listening: bool
+    priv owes_reread: bool
+    priv drops: u64
+}
+
+pub fn Feed.new() -> Feed { Feed { listening: false, owes_reread: false, drops: 0 } }
+
+pub fn Feed.is_listening(f: Feed) -> bool { f.listening }
+
+pub fn Feed.listening_confirmed(mut f: Feed) {
+    f.listening = true
+    f.owes_reread = true
+    f.drops = 0
+}
+
+pub fn Feed.line_lost(mut f: Feed) { f.listening = false }
+
+pub fn Feed.saw_drops(mut f: Feed, total: u64) {
+    if total != f.drops { f.owes_reread = true }
+    f.drops = total
+}
+
+pub fn Feed.take_reread(mut f: Feed) -> bool {
+    let due = f.listening && f.owes_reread
+    if due { f.owes_reread = false }
+    due
+}

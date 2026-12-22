@@ -1,0 +1,36 @@
+namespace pgkit.listener_tests
+
+test "a listener rereads after every connection and hears each note while connected" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let l = pgkit.listen(pgkit.fixture.target(server), ["orders", "Mixed Case"])
+        defer l.close()
+        assert l.next(5_000) is .Reread
+        assert l.next(50) is .Nothing
+        let _ = server.sql("NOTIFY orders, '7'; NOTIFY \"Mixed Case\"")?
+        assert l.next(5_000) == .Note { channel: "orders", payload: "7" }
+        assert l.next(5_000) == .Note { channel: "Mixed Case", payload: "" }
+        let _ = server.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'")?
+        assert l.next(5_000) is .Reread
+        let _ = server.sql("NOTIFY orders, '8'")?
+        assert l.next(5_000) == .Note { channel: "orders", payload: "8" }
+    }
+}
+
+test "a listener waits out a server that is down" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let away = pgkit.fixture.target(server)
+        away.place = .Socket { dir: "/nonexistent", port: 5432 }
+        let l = pgkit.listen(move away, ["orders"])
+        defer l.close()
+        let before = std.sys.Clock.now()
+        assert l.next(300) is .Nothing
+        let took_ms = (std.sys.Clock.now() - before) / 1_000_000
+        assert took_ms >= 300 && took_ms < 1_000
+        assert !l.is_listening()
+        assert l.last_error() is .Some(.Io(_))
+    }
+}

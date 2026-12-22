@@ -1,0 +1,91 @@
+namespace pgkit
+
+pub linear struct Pool {
+    priv slots: pool.Pool<Session>
+    priv target: Target
+}
+
+pub linear struct Lease {
+    pub session: Session
+    priv ticket: pool.LeaseTicket
+}
+
+pub struct Retries {
+    pub pace: schedule.Schedule
+    pub settle_within_ms: u64 = 10_000
+}
+
+pub fn Retries.standard() -> Retries fails { schedule.Error } {
+    Retries { pace: schedule.exponential(5_000_000).capped(1_000_000_000)?.jittered(.Equal)?.with_recurs(8)? }
+}
+
+pub fn Pool.new(move target: Target, size: pool.Config) -> Pool fails { pool.Error } {
+    Pool { slots: pool.Pool.new<Session>(size)?, target: move target }
+}
+
+pub fn Pool.take(mut p: Pool) -> Lease needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error, pool.Error } {
+    match move p.lease()? {
+        .Ok(lease) => lease,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn Pool.lease(mut p: Pool) -> Result<Lease, pg.Error> needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error } {
+    loop {
+        match move p.slots.acquire(std.sys.Clock.now())? {
+            .Reused { value, ticket } => {
+                let session = move value
+                if session.is_alive() { break .Ok(Lease { session: move session, ticket: move ticket }) }
+                p.slots.discard(move ticket)
+                session.close()
+                continue
+            },
+            .Create { ticket } => {
+                p.close_retired()
+                let opened: Result<Session, pg.Error> = try open(p.target)
+                match move opened {
+                    .Ok(session) => break .Ok(Lease { session: move session, ticket: move ticket }),
+                    .Err(e) => {
+                        p.slots.discard(move ticket)
+                        break .Err(e)
+                    },
+                }
+            },
+        }
+    }
+}
+
+pub fn Pool.give(mut p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Lease { session, ticket } = move lease
+    let healthy = session.is_usable()
+    match move p.slots.release_if_healthy(move ticket, move session, healthy, std.sys.Clock.now()) {
+        .Some(rejected) => rejected.close(),
+        .None => (),
+    }
+}
+
+pub fn Pool.with<T>(
+    mut p: Pool,
+    body: (mut Session) -> T from { body } fails E,
+) -> T needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error, pool.Error, E } {
+    let lease = p.take()?
+    defer p.give(move lease)
+    body(mut lease.session)?
+}
+
+pub fn Pool.stats(p: Pool) -> pool.Stats { p.slots.stats() }
+
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+    let Pool { slots, .. } = move p
+    for session in move slots.into_idle() { session.close() }
+}
+
+pub fn Session.is_alive(mut s: Session) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !s.is_usable() { return false }
+    while (try s.conn.poll_notification()).ok() is .Some(note) { if note is .None { break } }
+    s.is_usable()
+}
+
+priv fn Pool.close_retired(mut p: Pool) needs { std.sys.Net, std.sys.Poll } {
+    for session in move p.slots.drain_retired() { session.close() }
+}

@@ -28,6 +28,11 @@ pub layer CutLine(state: std.sync.Shared<std.sync.Mutex<Cut>>): std.sys.Net need
         refuse_when_cut(state, fd)?
         std.sys.Net.readable(fd)?
     }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        state.with_mutex { mut c => if c is .Done { fd: cut } && cut == raw { c = .Never } }
+        std.sys.Net.close(move fd)?
+    }
     ..
 }
 

@@ -4,6 +4,8 @@ Package {
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random]
     deps: [
+        Dep { name: "pool", source: .Blood, caps: [] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "pgkit.core", caps: [] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]

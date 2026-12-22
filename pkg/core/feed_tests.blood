@@ -1,0 +1,109 @@
+namespace pgkit.core.feed_tests
+
+@derive(Copy, Eq)
+priv enum Bug { None, RereadBeforeListening, NoRereadAfterReconnect, DropsIgnored }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Act { WriteA, WriteB, Connect, Lose, Next }
+
+@derive(Eq, Ord, Hash)
+priv struct World {
+    priv table: (u8, u8)
+    priv seen: (u8, u8)
+    priv registered: bool
+    priv queue: Vec<u8>
+    priv drops: u64
+    priv feed: pgkit.core.Feed
+    priv losses: u8
+}
+
+@derive(Copy)
+priv struct Listening { priv bug: Bug }
+
+impl verify.Named<Act> for Listening {
+    fn action_name(m: Listening, a: Act) -> str {
+        match a { .WriteA => "write_a", .WriteB => "write_b", .Connect => "connect", .Lose => "lose", .Next => "next" }
+    }
+}
+
+priv fn announce(mut w: World, key: u8) {
+    if !w.registered { return }
+    if w.queue.len() == 1 {
+        w.queue.clear()
+        w.drops += 1
+    }
+    w.queue.push(key)
+}
+
+impl verify.Model<World, Act> for Listening {
+    fn init(m: Listening, mut out: Vec<World>) {
+        out.push(World { table: (0, 0), seen: (0, 0), registered: false, queue: [], drops: 0, feed: pgkit.core.Feed.new(), losses: 0 })
+    }
+
+    fn actions(m: Listening, w: World, mut out: Vec<Act>) {
+        for a in [Act.WriteA, .WriteB, .Connect, .Lose, .Next] { out.push(a) }
+    }
+
+    fn step(m: Listening, w: World, a: Act) -> Option<World> {
+        let n = w.clone()
+        match a {
+            .WriteA => {
+                if w.table.0 == 2 { return .None }
+                n.table = (w.table.0 + 1, w.table.1)
+                announce(mut n, 0)
+            },
+            .WriteB => {
+                if w.table.1 == 2 { return .None }
+                n.table = (w.table.0, w.table.1 + 1)
+                announce(mut n, 1)
+            },
+            .Connect => {
+                if w.registered { return .None }
+                n.registered = true
+                let again = w.losses > 0 && m.bug is .NoRereadAfterReconnect
+                n.feed.listening_confirmed()
+                if again || m.bug is .RereadBeforeListening { let _ = n.feed.take_reread() }
+            },
+            .Lose => {
+                if !w.registered || w.losses == 2 { return .None }
+                n.registered = false
+                n.queue.clear()
+                n.drops = 0
+                n.losses += 1
+                n.feed.line_lost()
+                if m.bug is .RereadBeforeListening { n.seen = w.table }
+            },
+            .Next => {
+                if !w.registered { return .None }
+                if !(m.bug is .DropsIgnored) { n.feed.saw_drops(w.drops) }
+                if n.feed.take_reread() {
+                    n.seen = w.table
+                } else if w.queue.len() > 0 {
+                    n.seen = if w.queue[0] == 0 { (w.table.0, w.seen.1) } else { (w.seen.0, w.table.1) }
+                    n.queue.clear()
+                } else {
+                    return .None
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(m: Listening, w: World, mut out: Vec<verify.FailureId>) {
+        let feed = w.feed
+        if !(m.bug is .DropsIgnored) { feed.saw_drops(w.drops) }
+        let quiet = w.registered && w.queue.len() == 0 && !feed.take_reread()
+        if quiet && w.seen != w.table { out.push(verify.FailureId.invariant("quiet but behind", .Custom("stale"))) }
+    }
+}
+
+priv fn explored(bug: Bug) -> verify.Proof<Act> {
+    let spec = verify.spec<Listening, World, Act>(Listening { bug })
+    spec.try_explore(.{ name: "listening" }).verdict
+}
+
+test "a quiet listener has seen every change, lost lines and full queues included" { explored(.None).assert_proved() }
+
+test "each way of missing a change is caught" {
+    for bug in [Bug.RereadBeforeListening, .NoRereadAfterReconnect, .DropsIgnored] { assert explored(bug) is .Violated { .. } }
+}

@@ -1,0 +1,111 @@
+namespace pgkit
+
+pub fn Pool.transact<T, E>(
+    mut p: Pool,
+    options: pg.TxOptions,
+    retries: Retries,
+    body: (mut Session) -> Result<T, E>,
+) -> Result<Outcome<T>, E> needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error, pool.Error } {
+    let pace = retries.pace.start_at(std.sys.Clock.now())
+    loop {
+        let why: Stop<E> = match move attempt(mut p, options, body)? {
+            .Finished(outcome) => match move outcome {
+                .Committed(value) => return .Ok(.Committed(move value)),
+                .InDoubt { value, doubt } => match p.settle_within(doubt, retries.settle_within_ms) {
+                    .Finish => return .Ok(.Committed(move value)),
+                    .Replay => .Server(.Closed),
+                    .AskAgain | .Report => return .Ok(.InDoubt { value: move value, doubt: move doubt }),
+                },
+            },
+            .WroteNothing { stop, next } => {
+                if !(next is .Replay) { return halt(move stop)? }
+                move stop
+            },
+        }
+        if !wait_turn(mut pace) { return halt(move why)? }
+        continue
+    }
+}
+
+priv enum Stop<E> {
+    Server(pg.Error)
+    Body(E)
+}
+
+priv enum Attempt<T, E> {
+    Finished(Outcome<T>)
+    WroteNothing { stop: Stop<E>, next: pgkit.core.Next }
+}
+
+priv struct Halted {}
+
+priv fn halt<T, E>(move stop: Stop<E>) -> Result<Outcome<T>, E> fails { pg.Error } {
+    match move stop {
+        .Server(e) => fail e,
+        .Body(e) => .Err(move e),
+    }
+}
+
+priv fn attempt<T, E>(
+    mut p: Pool,
+    options: pg.TxOptions,
+    body: (mut Session) -> Result<T, E>,
+) -> Attempt<T, E> needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error } {
+    match move p.lease()? {
+        .Err(error) => .WroteNothing { next: if is_unreachable(error) { .Replay } else { .Report }, stop: .Server(error) },
+        .Ok(lease) => {
+            let held: Option<E> = .None
+            let result: Result<Outcome<T>, pg.Error> = try {
+                .Ok(transact(mut lease.session, options) { mut tx =>
+                    match move body(mut tx) {
+                        .Ok(value) => value,
+                        .Err(e) => {
+                            held = .Some(move e)
+                            fail Halted {}
+                        },
+                    }
+                }?)
+            } catch {
+                Halted {} => .Err(.Closed),
+                e => .Err(e),
+            }
+            let next = pgkit.core.after_failure(lease.session.trouble, lease.session.is_usable())
+            p.give(move lease)
+            match move result {
+                .Ok(outcome) => .Finished(move outcome),
+                .Err(error) => .WroteNothing { stop: if move held is .Some(e) { .Body(move e) } else { .Server(error) }, next },
+            }
+        },
+    }
+}
+
+priv fn Pool.settle_within(mut p: Pool, doubt: Doubt, within_ms: u64) -> pgkit.core.Next needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let give_up = std.sys.Clock.now() + within_ms * 1_000_000
+    let pause_ms: i64 = 5
+    loop {
+        let next = try { pgkit.core.after_settled(p.with { mut s => settle(mut s, doubt)? }?) } catch { _ => .AskAgain }
+        if !(next is .AskAgain) || std.sys.Clock.now() > give_up { break next }
+        std.sys.Clock.sleep(std.time.millis(pause_ms))
+        pause_ms = std.num.min(pause_ms * 2, 500)
+        continue
+    }
+}
+
+priv fn wait_turn(mut pace: schedule.Driver) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match pace.step(now, std.hash.xxh64("$now", 0), .None) {
+        .Continue { delay_ns, .. } => {
+            std.sys.Clock.sleep(std.time.nanos(delay_ns))
+            true
+        },
+        .Done => false,
+    }
+}
+
+priv fn is_unreachable(error: pg.Error) -> bool {
+    match error {
+        .Io(_) | .Closed => true,
+        .Server(e) => e.code == "57P03" || e.code == "57P01" || e.code == "53300",
+        _ => false,
+    }
+}
