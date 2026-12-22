@@ -4,8 +4,8 @@ Package {
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random]
     deps: [
-        Dep { name: "pgkit.core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "pgkit.core", caps: [] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]
-    test_deps: [Dep { name: "pgkit.scratch", source: .Path { path: "../scratch" }, caps: [.Clock, .Env, .Fs, .Net, .Process] }]
+    test_deps: [Dep { name: "pgkit.scratch", caps: [.Clock, .Env, .Fs, .Net, .Process] }]
 }
