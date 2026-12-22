@@ -1,0 +1,12 @@
+namespace pgkit
+
+pub fn Session.check_schema(mut s: Session, expected: Vec<str>) -> Vec<pgkit.core.Difference> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let read = transact(mut s, .{ read_only: true }) { mut tx =>
+        let _ = tx.script(pgkit.core.CATALOG_PATH)?
+        tx.query(pgkit.core.CATALOG, [])?
+    }?
+    let result = match move read { .Committed(result) => result, .InDoubt { value, .. } => value }
+    let running: Vec<str> = []
+    for row in 0u64..result.rows.len() { running.push(text_at(result, row, 0) ?? "") }
+    pgkit.core.differences(expected, running)
+}

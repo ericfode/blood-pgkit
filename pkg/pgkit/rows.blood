@@ -1,0 +1,82 @@
+namespace pgkit
+
+pub fn Session.select<R: pgkit.core.Row>(mut s: Session, tail: str, params: [pg.Param]) -> Vec<R> needs { std.sys.Net, std.sys.Poll } fails { pg.Error, pgkit.core.BadCell } {
+    rows_of<R>(s.query(pgkit.core.select_sql(pgkit.core.Row.table<R>(), tail), params)?)?
+}
+
+pub fn Session.find<R: pgkit.core.Row>(mut s: Session, key: pgkit.core.Key<R>) -> Option<R> needs { std.sys.Net, std.sys.Poll } fails { pg.Error, pgkit.core.BadCell } {
+    let params: Vec<pg.Param> = key.cells.map { cell => pg.Param.text(cell) }
+    let found = s.select<R>(pgkit.core.by_key(pgkit.core.Row.table<R>()), params)?
+    (try found.pop()).ok()
+}
+
+pub fn Session.insert<N: pgkit.core.Insert, R: pgkit.core.Row>(mut s: Session, new: N) -> R needs { std.sys.Net, std.sys.Poll } fails { pg.Error, pgkit.core.BadCell } {
+    let table = pgkit.core.Insert.into_table<N>()
+    let cells = pgkit.core.Insert.cells(new)
+    let sql = "${pgkit.core.insert_sql(table, cells)} RETURNING ${pgkit.core.Row.table<R>().names()}"
+    let made = rows_of<R>(s.query(sql, params_of(pgkit.core.sent(table, cells)))?)?
+    made.pop() ?? fail pg.Error.Protocol("a trigger dropped the row without an error")
+}
+
+pub fn Session.insert_new<N: pgkit.core.Insert>(mut s: Session, new: N) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let table = pgkit.core.Insert.into_table<N>()
+    let cells = pgkit.core.Insert.cells(new)
+    s.exec("${pgkit.core.insert_sql(table, cells)} ${pgkit.core.keep_old_sql()}", params_of(pgkit.core.sent(table, cells)))? == 1
+}
+
+pub fn Session.insert_all<N: pgkit.core.Insert>(mut s: Session, rows: [N]) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if rows.len() == 0 { return 0 }
+    let table = pgkit.core.Insert.into_table<N>()
+    let chunks: Vec<Vec<u8>> = []
+    let text: str = ""
+    for row in rows {
+        pgkit.core.push_copy_line(mut text, table, pgkit.core.Insert.cells(row))
+        if text.len() >= COPY_CHUNK {
+            chunks.push(std.bytes.of_str(text))
+            text = ""
+        }
+    }
+    if !text.is_empty() { chunks.push(std.bytes.of_str(text)) }
+    s.noting(try s.conn.copy_in_chunks(pgkit.core.copy_sql(table), chunks))?
+}
+
+pub fn Session.upsert_all<N: pgkit.core.Insert>(mut s: Session, rows: [N]) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if rows.len() == 0 { return }
+    let table = pgkit.core.Insert.into_table<N>()
+    let batch = pg.Pipeline.new()
+    for row in rows {
+        let cells = pgkit.core.Insert.cells(row)
+        let sql = "${pgkit.core.insert_sql(table, cells)} ${pgkit.core.replace_sql(table)}"
+        batch.add_exec_stmt(sql, params_of(pgkit.core.sent(table, cells)), statement_id(sql), .Auto)
+    }
+    for result in s.noting(try s.conn.run_pipeline(move batch))? {
+        if result is .Error(e) { s.noting<()>(.Err(.Server(e.clone())))? }
+    }
+}
+
+pub fn cell<T: pgkit.core.Column>(result: pg.QueryResult, row: u64, column: u64) -> Option<T> fails { pgkit.core.BadCell } {
+    pgkit.core.optional<T>([text_at(result, row, column)], 0, "column $column")?
+}
+
+pub fn param<T: pgkit.core.Column>(value: T) -> pg.Param { pg.Param.text(pgkit.core.Column.to_cell(value)) }
+
+priv const COPY_CHUNK: u64 = 65_536
+
+priv fn params_of(cells: Vec<Option<str>>) -> Vec<pg.Param> {
+    cells.map { cell => if cell is .Some(text) { pg.Param.text(text) } else { pg.Param.null() } }
+}
+
+priv fn rows_of<R: pgkit.core.Row>(result: pg.QueryResult) -> Vec<R> fails { pgkit.core.BadCell } {
+    let out: Vec<R> = []
+    for row in result.rows {
+        let cells: Vec<Option<str>> = []
+        for cell in row {
+            match cell {
+                .None => cells.push(.None),
+                .Some(bytes) => cells.push(.Some(std.bytes.to_str(bytes) ?? fail pgkit.core.BadCell { column: result.fields[cells.len()].name.clone(), wanted: "UTF-8 text", found: .None })),
+            }
+        }
+        out.push(pgkit.core.Row.read<R>(cells)?)
+    }
+    out
+}

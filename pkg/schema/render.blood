@@ -1,0 +1,166 @@
+namespace pgkit.schema
+
+@derive(Eq, Show)
+pub struct Clash { pub name: str }
+
+pub fn render(tables: Vec<Table>, lines: Vec<str>, namespace_name: str) -> str fails { Clash } {
+    refuse_clashes(tables)?
+    let out: str = "namespace $namespace_name\n\n"
+    out.push("pub fn schema_lines() -> std.Vec<str> {\n    [\n")
+    for line in lines { out.push("        ${raw_text(line)},\n") }
+    out.push("    ]\n}\n")
+    for table in tables {
+        push_row(mut out, table)
+        if has_defaults(table) { push_new(mut out, table) }
+    }
+    out
+}
+
+pub fn type_name(table: Table) -> str {
+    let out: str = ""
+    let raise = true
+    let full: str = if table.schema == "public" { table.name.clone() } else { "${table.schema}_${table.name}" }
+    for b in std.bytes.of_str(full) {
+        if !is_word_byte(b) || b == '_' {
+            raise = true
+            continue
+        }
+        let up = raise && b >= 'a' && b <= 'z'
+        out.push(std.bytes.to_str([if up { b - 32 } else { b }]) ?? "")
+        raise = false
+    }
+    if out.is_empty() || std.text.is_ascii_digit(std.bytes.of_str(out)[0]) { "Table$out" } else { out }
+}
+
+pub fn field_name(column: str) -> str {
+    let out: str = ""
+    for b in std.bytes.of_str(column) { out.push(if is_word_byte(b) { std.bytes.to_str([b]) ?? "_" } else { "_" }) }
+    if std.text.is_ascii_digit(std.bytes.of_str(out)[0]) { return "column_$out" }
+    if RESERVED.contains(out) { return "${out}_" }
+    if KEYWORDS.contains(out) { "r#$out" } else { out }
+}
+
+priv const KEYWORDS: Vec<str> = [
+    "break", "const", "continue", "else", "ensures", "enum", "false", "fn", "for", "if", "let", "loop", "match", "move", "mut",
+    "namespace", "priv", "provide", "recur", "region", "requires", "return", "struct", "test", "true", "try", "while",
+]
+
+priv const RESERVED: Vec<str> = ["_", "Self", "pgkit", "self", "std"]
+
+priv fn is_word_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+priv fn refuse_clashes(tables: Vec<Table>) fails { Clash } {
+    let types: Set<str> = Set.new()
+    for table in tables {
+        let fields: Set<str> = Set.new()
+        let name = type_name(table)
+        if !types.insert(name.clone()) || (has_defaults(table) && !types.insert("New$name")) { fail Clash { name } }
+        for column in table.columns {
+            if !fields.insert(field_name(column.name)) { fail Clash { name: "${table.name}.${column.name}" } }
+        }
+    }
+}
+
+priv fn push_row(mut out: str, table: Table) {
+    let name = type_name(table)
+    out.push("\n${derives(table)}\npub struct $name {\n")
+    for c in table.columns { out.push("    pub ${field_name(c.name)}: ${if c.nullable { "std.Option<${value_type(c)}>" } else { value_type(c) }}\n") }
+    out.push("}\n\nimpl pgkit.core.Row for $name {\n    fn table() -> pgkit.core.TableDef {\n        pgkit.core.TableDef {\n")
+    out.push("            schema: ${plain_text(table.schema)}\n            name: ${plain_text(table.name)}\n            columns: [\n")
+    for c in table.columns { out.push("                pgkit.core.ColumnDef { name: ${plain_text(c.name)}${if c.generated { ", generated: true" } else { "" }} },\n") }
+    out.push("            ]\n            key: [${std.text.join(table.key.map { k => plain_text(k) }, ", ")}]\n        }\n    }\n")
+    out.push("    fn read(cells: [std.Option<str>]) -> Self fails { pgkit.core.BadCell } {\n        $name {\n")
+    let at: u64 = 0
+    for c in table.columns {
+        let kind: str = if c.nullable { "optional" } else { "required" }
+        out.push("            ${field_name(c.name)}: pgkit.core.$kind<${value_type(c)}>(cells, $at, ${plain_text(c.name)})?\n")
+        at += 1
+    }
+    out.push("        }\n    }\n}\n")
+    push_insert(mut out, name, table, false)
+    if !table.key.is_empty() { push_key(mut out, name, table) }
+}
+
+priv fn push_new(mut out: str, table: Table) {
+    let name = "New${type_name(table)}"
+    out.push("\n${derives(table)}\npub struct $name {\n")
+    for c in table.columns {
+        if c.generated { continue }
+        let kind: str = if c.defaulted { "std.Option<${value_type(c)}> = .None" } else if c.nullable { "std.Option<${value_type(c)}>" } else { value_type(c) }
+        out.push("    pub ${field_name(c.name)}: $kind\n")
+    }
+    out.push("}\n")
+    push_insert(mut out, name, table, true)
+}
+
+priv fn push_insert(mut out: str, name: str, table: Table, is_new: bool) {
+    out.push("\nimpl pgkit.core.Insert for $name {\n    fn into_table() -> pgkit.core.TableDef { pgkit.core.Row.table<${type_name(table)}>() }\n")
+    out.push("    fn cells(x: Self) -> std.Vec<pgkit.core.Cell> {\n        [\n")
+    for c in table.columns {
+        let field = field_name(c.name)
+        let made: str = if c.generated {
+            ".Default"
+        } else if is_new && c.defaulted {
+            "pgkit.core.defaulted(x.$field)"
+        } else if c.nullable {
+            "pgkit.core.nullable(x.$field)"
+        } else {
+            "pgkit.core.given(x.$field)"
+        }
+        out.push("            $made,\n")
+    }
+    out.push("        ]\n    }\n}\n")
+}
+
+priv fn push_key(mut out: str, name: str, table: Table) {
+    let params: Vec<str> = []
+    let cells: Vec<str> = []
+    for key in table.key {
+        for c in table.columns {
+            if c.name != key { continue }
+            params.push("${field_name(c.name)}: ${value_type(c)}")
+            cells.push("pgkit.core.Column.to_cell(${field_name(c.name)})")
+        }
+    }
+    out.push("\npub fn $name.key(${std.text.join(params, ", ")}) -> pgkit.core.Key<$name> {\n")
+    out.push("    pgkit.core.Key { cells: [${std.text.join(cells, ", ")}] }\n}\n")
+}
+
+priv fn has_defaults(table: Table) -> bool { table.columns.any { c => c.defaulted } }
+
+priv fn derives(table: Table) -> str {
+    let holds_json = table.columns.any { c => base_type(c.base) == "std.json.Value" }
+    if holds_json { "@derive(Eq)" } else { "@derive(Eq, Show)" }
+}
+
+priv fn value_type(c: Column) -> str {
+    let known = base_type(c.base)
+    if !c.array { return if known.is_empty() { "str" } else { known } }
+    if known.is_empty() { "str" } else { "std.Vec<$known>" }
+}
+
+priv fn base_type(name: str) -> str {
+    match name {
+        "int2" => "i16",
+        "int4" => "i32",
+        "int8" | "oid" => "i64",
+        "float4" | "float8" => "f64",
+        "bool" => "bool",
+        "numeric" => "pgkit.core.Numeric",
+        "uuid" => "pgkit.core.Uuid",
+        "bytea" => "pgkit.core.Bytes",
+        "timestamptz" => "std.time.Timestamp",
+        "date" => "pgkit.core.Date",
+        "json" | "jsonb" => "std.json.Value",
+        "text" | "varchar" | "bpchar" | "name" => "str",
+        _ => "",
+    }
+}
+
+priv fn plain_text(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "$$$$")}\"" }
+
+priv fn raw_text(text: str) -> str {
+    let fence: str = "#"
+    while text.contains("\"$fence") { fence.push("#") }
+    "r$fence\"$text\"$fence"
+}

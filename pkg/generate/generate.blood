@@ -1,0 +1,52 @@
+namespace pgkit.generate
+
+@derive(cli.Command)
+pub struct Ask {
+    @cli.Command(positional: true, help: "SQL file that creates the tables")
+    schema: str,
+    @cli.Command(positional: true, help: "Blood file to write")
+    output: str,
+    @cli.Command(positional: true, help: "Namespace of the written file")
+    space: str,
+    @cli.Command(help: "PostgreSQL image that loads the schema", default: "postgres:19-alpine")
+    image: str,
+    @cli.Command(help: "Write nothing, and fail when the file is out of date")
+    check: bool,
+}
+
+pub fn from_file(schema: str, space: str, image: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { pgkit.scratch.Failed, pgkit.schema.Clash, std.json.Bad } {
+    let server = pgkit.scratch.start(.{ image: image.clone() })?
+    defer server.stop()
+    server.load(schema)?
+    from_server(server, space)?
+}
+
+pub fn from_server(server: pgkit.scratch.Server, space: str) -> str needs { std.sys.Process } fails { pgkit.scratch.Failed, pgkit.schema.Clash, std.json.Bad } {
+    let tables = pgkit.schema.read_tables(server.sql(pgkit.schema.TABLES)?)?
+    let lines = pgkit.schema.read_lines(server.sql(pgkit.schema.lines_sql())?)?
+    pgkit.schema.render(tables, lines, space)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let ask = cli.parse_self<Ask>()?
+        let made = from_file(ask.schema, ask.space, ask.image)?
+        if !ask.check {
+            std.sys.Fs.write_atomic(ask.output, made)?
+            return 0
+        }
+        if std.sys.Fs.read_text(ask.output)? == made { return 0 }
+        stop("${ask.output} is out of date with ${ask.schema}")
+    } catch {
+        pgkit.scratch.Failed { why } => stop(why),
+        pgkit.schema.Clash { name } => stop("two names in the schema become $name"),
+        std.sys.IoError { kind, .. } => stop("cannot read or write the output file: $kind"),
+        std.json.Bad { .. } | std.Malformed { .. } => stop("PostgreSQL or the output file held text that is not readable"),
+        usage => cli.report(usage),
+    }
+}
+
+priv fn stop(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("generate: $why")
+    1
+}

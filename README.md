@@ -4,8 +4,10 @@ PostgreSQL for [Blood](https://github.com/anomalyco/blood) programs, on top of B
 
 | Package | Holds | Entry points |
 |---|---|---|
-| `pgkit` | clock, files, network, random | `open`, `Session.query`, `Session.exec`, `Session.script`, `transact`, `settle`, `Pool.with`, `Pool.transact`, `listen`, `Listener.next` |
-| `pgkit.core` | nothing | `Limits`, `judge_reply`, `judge_status`, `after_settled`, `Feed` |
+| `pgkit` | clock, files, network, random | `open`, `Session.query`, `Session.exec`, `Session.script`, `transact`, `settle`, `Pool.with`, `Pool.transact`, `listen`, `Listener.next`, `Session.select`, `find`, `insert`, `insert_new`, `insert_all`, `upsert_all`, `check_schema` |
+| `pgkit.core` | nothing | `Limits`, `judge_reply`, `judge_status`, `after_settled`, `Feed`, `Row`, `Insert`, `Column` |
+| `pgkit.schema` | nothing | `render`: Blood source for a set of tables |
+| `pgkit.generate` | as `pgkit.scratch`, and standard output | program that turns a schema file into Blood types |
 | `pgkit.scratch` | clock, environment, files, network, processes | `start`, `Server.stop`: a throwaway PostgreSQL 19 in Docker for tests |
 
 Your package lists both `pgkit` and `pg`, because parameters and errors are `pg` types. Then run `blood pkg lock`.
@@ -47,5 +49,28 @@ A session opens with limits already in force: 60 seconds for a statement, 10 for
 `Pool.transact` repeats work that wrote nothing because the server refused the order of commits or the line was lost, and settles a doubt itself. Its body runs again on each try, so keep outside effects out of it. `InDoubt` remains for a server that cannot tell or does not answer in time. A pool hands out a session after checking that its line is up, and closes any that comes back broken or inside a transaction. Settings that a body changes stay with the session.
 
 `Listener.next` returns `Reread` after every connection and whenever notes were dropped: read everything you follow again, because changes may have passed unheard. After that, each `Note` arrives once while the line holds. Over TCP it looks for notes every 20 ms. On a local socket it sleeps until one arrives.
+
+## Typed rows
+
+Write your tables as SQL, then generate their types from a checkout of this repository. The program loads the file into a throwaway PostgreSQL 19 and reads the tables back, so any valid SQL works.
+
+```
+blood run pgkit.generate.main -- schema.sql pkg/tables/tables.blood app.tables
+```
+
+Commit the output. Run the same command with `--check` in your gate, and it fails when the output is out of date. The package that holds the output needs only `Dep { name: "pgkit.core", caps: [] }`.
+
+```blood
+let note: app.tables.Note = s.insert(app.tables.NewNote { body: "hello" })?
+let same = s.find(app.tables.Note.key(note.id))?
+let recent = s.select<app.tables.Note>("WHERE t.at_ms > $$1 ORDER BY t.id", [pgkit.param(since)])?
+let differences = s.check_schema(app.tables.schema_lines())?
+```
+
+- Each table becomes a struct. A table with defaults also gets a `New` struct, where `.None` in such a column means the default. Generated columns are read and never written.
+- `insert_all` sends every row in one COPY. `upsert_all` replaces rows that have the same key. Each does all of its work or none. Called inside `transact`, they are part of that transaction.
+- `insert_new` answers whether the row was new.
+- `numeric` stays exact text. JSON numbers keep their digits. `timestamptz` holds microseconds, for years 1677 to 2262. A type the library does not know is read as text.
+- `check_schema` compares tables, columns, constraints, indexes, triggers, functions, views, sequences, types and row policies. It leaves out partitions, owners, grants and anything an extension made. Generate with the same major version of PostgreSQL that you run, because the wording of definitions differs between versions.
 
 `bash gate.sh` runs everything. It needs Blood 0.0.19 and Docker.

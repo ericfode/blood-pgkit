@@ -1,0 +1,35 @@
+namespace pgkit.schema.render_tests
+
+priv fn table(schema: str, name: str, columns: Vec<str>) -> pgkit.schema.Table {
+    pgkit.schema.Table {
+        schema: schema.clone()
+        name: name.clone()
+        columns: columns.map { c => pgkit.schema.Column { name: c.clone(), base: "text", array: false, nullable: false, defaulted: true, generated: false } }
+        key: []
+    }
+}
+
+test "names become valid Blood names" {
+    assert pgkit.schema.type_name(table("public", "order_line", [])) == "OrderLine"
+    assert pgkit.schema.type_name(table("shop", "Order", [])) == "ShopOrder"
+    assert pgkit.schema.type_name(table("public", "2fa", [])) == "Table2fa"
+    for (name, want) in [("match", "r#match"), ("self", "self_"), ("Unit price", "Unit_price"), ("2nd", "column_2nd"), ("std", "std_")] {
+        assert pgkit.schema.field_name(name) == want
+    }
+}
+
+test "two names that would become one are refused" {
+    let cases: Vec<Vec<pgkit.schema.Table>> = [
+        [table("public", "a_b", []), table("a", "b", [])],
+        [table("public", "new_a", ["x"]), table("public", "a", ["x"])],
+        [table("public", "a", ["x y", "x_y"])],
+    ]
+    for tables in cases {
+        assert (try pgkit.schema.render(tables, [], "n")).is_err()
+    }
+}
+
+test "text that ends a raw string early gets a longer fence" {
+    let made = pgkit.schema.render([], ["say \"# and \"##"], "n")?
+    assert made.contains("r###\"say \"# and \"##\"###")
+}

@@ -1,0 +1,92 @@
+namespace pgkit.core
+
+@derive(Eq, Show)
+pub enum Difference {
+    Missing(str)
+    Extra(str)
+}
+
+pub fn differences(expected: Vec<str>, running: Vec<str>) -> Vec<Difference> {
+    let wanted: Set<str> = Set.new()
+    for line in expected { let _ = wanted.insert(line.clone()) }
+    let present: Set<str> = Set.new()
+    for line in running { let _ = present.insert(line.clone()) }
+    let out: Vec<Difference> = []
+    for line in expected { if !present.contains(line) { out.push(.Missing(line.clone())) } }
+    for line in running { if !wanted.contains(line) { out.push(.Extra(line.clone())) } }
+    out
+}
+
+pub const CATALOG_PATH: str = "SET LOCAL search_path = pg_catalog"
+
+pub const CATALOG: str = r#"
+WITH space AS (
+  SELECT oid, nspname FROM pg_namespace
+  WHERE nspname <> 'information_schema' AND nspname !~ '^pg_'
+), owned AS (
+  SELECT classid, objid FROM pg_depend WHERE deptype = 'e'
+), rel AS (
+  SELECT c.*, format('%I.%I', s.nspname, c.relname) AS label
+  FROM pg_class c JOIN space s ON s.oid = c.relnamespace
+  WHERE NOT c.relispartition AND NOT EXISTS (SELECT FROM owned o WHERE o.classid = 'pg_class'::regclass AND o.objid = c.oid)
+), typ AS (
+  SELECT t.*, format('%I.%I', s.nspname, t.typname) AS label
+  FROM pg_type t JOIN space s ON s.oid = t.typnamespace
+  WHERE NOT EXISTS (SELECT FROM owned o WHERE o.classid = 'pg_type'::regclass AND o.objid = t.oid)
+), line(text) AS (
+  SELECT concat_ws(' ', 'table', label, CASE relpersistence WHEN 'u' THEN 'unlogged' END,
+    'partition by ' || pg_get_partkeydef(oid),
+    'with (' || (SELECT string_agg(o, ', ' ORDER BY o) FROM unnest(reloptions) o) || ')',
+    CASE WHEN relrowsecurity THEN 'row security' END, CASE WHEN relforcerowsecurity THEN 'forced' END)
+  FROM rel WHERE relkind IN ('r', 'p')
+  UNION ALL
+  SELECT concat_ws(' ', 'column', format('%s.%I', r.label, a.attname), format_type(a.atttypid, a.atttypmod),
+    CASE WHEN a.attcollation <> t.typcollation THEN 'collate ' || a.attcollation::regcollation::text END,
+    CASE WHEN a.attnotnull THEN 'not null' END,
+    CASE a.attidentity WHEN 'a' THEN 'identity always' WHEN 'd' THEN 'identity by default' END,
+    CASE a.attgenerated WHEN 's' THEN 'generated stored' WHEN 'v' THEN 'generated virtual' WHEN '' THEN CASE WHEN d.oid IS NOT NULL THEN 'default' END END,
+    pg_get_expr(d.adbin, d.adrelid))
+  FROM rel r JOIN pg_attribute a ON a.attrelid = r.oid AND a.attnum > 0 AND NOT a.attisdropped
+  JOIN pg_type t ON t.oid = a.atttypid
+  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+  WHERE r.relkind IN ('r', 'p', 'c')
+  UNION ALL
+  SELECT concat_ws(' ', 'constraint', coalesce(r.label, t.label), quote_ident(c.conname), pg_get_constraintdef(c.oid))
+  FROM pg_constraint c LEFT JOIN rel r ON r.oid = c.conrelid LEFT JOIN typ t ON t.oid = c.contypid
+  WHERE coalesce(r.oid, t.oid) IS NOT NULL AND NOT (c.contype = 'n' AND c.convalidated) AND c.contype <> 't'
+  UNION ALL
+  SELECT concat_ws(' ', pg_get_indexdef(i.indexrelid), CASE WHEN NOT i.indisvalid THEN 'invalid' END)
+  FROM pg_index i JOIN rel r ON r.oid = i.indrelid
+  WHERE NOT EXISTS (SELECT FROM pg_constraint c WHERE c.conindid = i.indexrelid AND c.contype IN ('p', 'u', 'x'))
+  UNION ALL
+  SELECT concat_ws(' ', pg_get_triggerdef(g.oid), CASE g.tgenabled WHEN 'D' THEN 'disabled' WHEN 'R' THEN 'on replica' WHEN 'A' THEN 'always' END)
+  FROM pg_trigger g JOIN rel r ON r.oid = g.tgrelid WHERE NOT g.tgisinternal
+  UNION ALL
+  SELECT concat_ws(' ', 'policy', r.label, quote_ident(p.polname), CASE WHEN p.polpermissive THEN 'permissive' ELSE 'restrictive' END, p.polcmd::text,
+    'to ' || (SELECT string_agg(coalesce(u.rolname, 'public'), ', ' ORDER BY u.rolname) FROM unnest(p.polroles) x LEFT JOIN pg_roles u ON u.oid = x),
+    'using ' || pg_get_expr(p.polqual, p.polrelid), 'check ' || pg_get_expr(p.polwithcheck, p.polrelid))
+  FROM pg_policy p JOIN rel r ON r.oid = p.polrelid
+  UNION ALL
+  SELECT CASE WHEN p.prokind IN ('f', 'p') THEN rtrim(pg_get_functiondef(p.oid), E'\n')
+    ELSE format('aggregate %I.%I(%s) returns %s', s.nspname, p.proname, pg_get_function_arguments(p.oid), pg_get_function_result(p.oid)) END
+  FROM pg_proc p JOIN space s ON s.oid = p.pronamespace
+  WHERE NOT EXISTS (SELECT FROM owned o WHERE o.classid = 'pg_proc'::regclass AND o.objid = p.oid)
+    AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'i')
+  UNION ALL
+  SELECT concat_ws(' ', CASE relkind WHEN 'v' THEN 'view' ELSE 'materialized view' END, label, 'as', pg_get_viewdef(oid))
+  FROM rel WHERE relkind IN ('v', 'm')
+  UNION ALL
+  SELECT format('sequence %s %s start %s step %s from %s to %s%s', r.label, format_type(q.seqtypid, NULL), q.seqstart, q.seqincrement, q.seqmin, q.seqmax, CASE WHEN q.seqcycle THEN ' cycle' END)
+  FROM pg_sequence q JOIN rel r ON r.oid = q.seqrelid
+  UNION ALL
+  SELECT format('enum %s (%s)', t.label, (SELECT string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder) FROM pg_enum e WHERE e.enumtypid = t.oid))
+  FROM typ t WHERE t.typtype = 'e'
+  UNION ALL
+  SELECT concat_ws(' ', 'domain', t.label, format_type(t.typbasetype, t.typtypmod), CASE WHEN t.typnotnull THEN 'not null' END, 'default ' || t.typdefault)
+  FROM typ t WHERE t.typtype = 'd'
+  UNION ALL
+  SELECT concat_ws(' ', 'range', t.label, format_type(g.rngsubtype, NULL))
+  FROM typ t JOIN pg_range g ON g.rngtypid = t.oid WHERE t.typtype = 'r'
+)
+SELECT text FROM line ORDER BY text COLLATE "C"
+"#
