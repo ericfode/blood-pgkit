@@ -83,7 +83,11 @@ priv fn Pool.settle_within(mut p: Pool, doubt: Doubt, within_ms: u64) -> pgkit.c
     let give_up = std.sys.Clock.now() + within_ms * 1_000_000
     let pause_ms: i64 = 5
     loop {
-        let next = try { pgkit.core.after_settled(p.with { mut s => settle(mut s, doubt)? }?) } catch { _ => .AskAgain }
+        let next = try { pgkit.core.after_settled(p.with { mut s => settle(mut s, doubt)? }?) } catch {
+            pool.Error.Full => .AskAgain,
+            pool.Error.Closed | pool.Error.InvalidConfig | pool.Error.KeyLimitReached => .Report,
+            e => if is_unreachable(e) { .AskAgain } else { .Report },
+        }
         if !(next is .AskAgain) || std.sys.Clock.now() > give_up { break next }
         std.sys.Clock.sleep(std.time.millis(pause_ms))
         pause_ms = std.num.min(pause_ms * 2, 500)
