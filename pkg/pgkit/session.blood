@@ -57,7 +57,7 @@ pub fn Session.history(s: Session) -> str { s.history.clone() }
 
 pub fn Session.trouble(s: Session) -> str { s.trouble.clone() }
 
-priv fn Session.noting<T>(mut s: Session, move result: Result<T, pg.Error>) -> T fails { pg.Error } {
+fn Session.noting<T>(mut s: Session, move result: Result<T, pg.Error>) -> T fails { pg.Error } {
     match move result {
         .Ok(value) => value,
         .Err(e) => {
@@ -96,12 +96,22 @@ priv fn config(target: Target, host: str, port: u16, sslmode: pg.SslMode) -> pg.
     }
 }
 
+priv const TEXT_FORMS: [(str, str); 4] = [("DateStyle", "ISO"), ("TimeZone", "UTC"), ("bytea_output", "hex"), ("extra_float_digits", "1")]
+
 priv const HISTORY: str = "SELECT extract(epoch FROM stats_reset)::text FROM pg_catalog.pg_stat_bgwriter"
 
 priv fn prepare(mut conn: pg.Conn, limits: pgkit.core.Limits) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    for (name, value) in limits.pairs() {
-        let _ = conn.query("SELECT pg_catalog.set_config($$1, $$2, false)", [pg.Param.text(name), pg.Param.text(value)], 0, .None)?
+    let calls: Vec<str> = []
+    let params: Vec<pg.Param> = []
+    for (name, value) in TEXT_FORMS {
+        calls.push("pg_catalog.set_config('$name', '$value', false)")
     }
+    for (name, value) in limits.pairs() {
+        params.push(pg.Param.text(name))
+        params.push(pg.Param.text(value))
+        calls.push("pg_catalog.set_config($$${params.len() - 1}, $$${params.len()}, false)")
+    }
+    let _ = conn.query("SELECT ${std.text.join(calls, ", ")}", params, 0, .None)?
     let answer = conn.query(HISTORY, [], 0, .None)?
     text_at(answer, 0, 0) ?? ""
 }

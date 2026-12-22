@@ -1,0 +1,11 @@
+Package {
+    name: "pgkit.generate"
+    version: "0.1.0"
+    entry: "pgkit.generate.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    deps: [
+        Dep { name: "pgkit.core", caps: [] }
+        Dep { name: "pgkit.schema", caps: [] }
+        Dep { name: "pgkit.scratch", caps: [.Clock, .Env, .Fs, .Net, .Process] }
+    ]
+}

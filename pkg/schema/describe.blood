@@ -1,0 +1,48 @@
+namespace pgkit.schema
+
+@derive(Eq, Show, std.Json)
+pub struct Column {
+    pub name: str
+    pub base: str
+    pub array: bool
+    pub nullable: bool
+    pub defaulted: bool
+    pub generated: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Table {
+    pub schema: str
+    pub name: str
+    pub columns: Vec<Column>
+    pub key: Vec<str>
+}
+
+pub fn read_tables(answer: str) -> Vec<Table> fails { std.json.Bad } { std.json.decode<Vec<Table>>(answer)? }
+
+pub fn read_lines(answer: str) -> Vec<str> fails { std.json.Bad } { std.json.decode<Vec<str>>(answer)? }
+
+pub fn lines_sql() -> str { "BEGIN; ${pgkit.core.CATALOG_PATH}; SELECT coalesce(json_agg(text), '[]') FROM (${pgkit.core.CATALOG}) l; COMMIT" }
+
+pub const TABLES: str = r#"
+WITH RECURSIVE kind AS (
+  SELECT oid AS typid, oid AS base, typnotnull AS strict FROM pg_catalog.pg_type
+  UNION ALL
+  SELECT k.typid, t.typbasetype, k.strict FROM kind k JOIN pg_catalog.pg_type t ON t.oid = k.base WHERE t.typtype = 'd'
+), plain AS (
+  SELECT k.typid, k.strict, t.typname, t.typcategory = 'A' AND t.typelem <> 0 AND t.typlen = -1 AS listed, e.typname AS item
+  FROM kind k JOIN pg_catalog.pg_type t ON t.oid = k.base LEFT JOIN pg_catalog.pg_type e ON e.oid = t.typelem
+  WHERE t.typtype <> 'd'
+)
+SELECT coalesce(json_agg(json_build_object('schema', n.nspname, 'name', c.relname,
+  'key', coalesce((SELECT json_agg(a.attname ORDER BY k.at) FROM pg_catalog.pg_constraint p, unnest(p.conkey) WITH ORDINALITY k(num, at)
+    JOIN pg_catalog.pg_attribute a ON a.attnum = k.num WHERE p.conrelid = c.oid AND p.contype = 'p' AND a.attrelid = c.oid), '[]'),
+  'columns', (SELECT coalesce(json_agg(json_build_object('name', a.attname, 'base', CASE WHEN p.listed THEN p.item ELSE p.typname END, 'array', p.listed,
+    'nullable', NOT (a.attnotnull OR p.strict), 'defaulted', (a.atthasdef AND a.attgenerated = '') OR a.attidentity = 'd',
+    'generated', a.attgenerated <> '' OR a.attidentity = 'a') ORDER BY a.attnum), '[]')
+    FROM pg_catalog.pg_attribute a JOIN plain p ON p.typid = a.atttypid WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped)
+  ) ORDER BY n.nspname <> 'public', n.nspname, c.relname), '[]')
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+  AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+"#

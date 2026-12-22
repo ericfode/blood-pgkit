@@ -1,0 +1,141 @@
+namespace pgkit.rows_tests
+
+priv fn setup(server: pgkit.scratch.Server) -> pgkit.Session needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pgkit.scratch.Failed, pg.Error } {
+    server.load("pkg/pgkit/sample.sql")?
+    pgkit.open(pgkit.fixture.target(server))?
+}
+
+priv const AWKWARD: Vec<str> = ["", "NULL", "null", "\\N", "\\D", "\\.", "{}", "a,b", "\"", "\\", "\t", "\n", "\r", "é☃😀", " ", "'"]
+
+priv const RATIOS: [f64; 6] = [0.1, -0.0, 1.0e300, 5.0e-324, 123456789.125, std.f64.INFINITY]
+
+priv fn draw_text(mut t: std.Tape) -> str {
+    let out: str = ""
+    for _i in 0u64..t.uint_span(0, 4) { out.push(if t.bool() { AWKWARD[t.pick(AWKWARD.len())].clone() } else { t.ascii(6).replace("\0", "") }) }
+    out
+}
+
+priv fn draw_row(mut t: std.Tape, id: i64) -> pgkit.sample.EveryKind fails { std.NotFound } {
+    let token: [u8; 16] = [0; 16]
+    for i in 0u64..16 { token[i] = t.uint_span(0, 255).to_u8() }
+    let doc = std.json.object()
+    doc.push("k", .Str { value: draw_text(mut t) })
+    doc.push("n", .Number { value: std.json.Number { text: "${t.int_span(-9_000_000_000_000_000_000, 9_000_000_000_000_000_000)}" } })
+    pgkit.sample.EveryKind {
+        id
+        small: t.int_span(-32_768, 32_767).to_i16()
+        whole: if t.bool() { .Some(t.int_span(-2_147_483_648, 2_147_483_647).to_i32()) } else { .None }
+        ratio: RATIOS[t.pick(RATIOS.len())]
+        exact: pgkit.core.Numeric.parse("${t.int_span(-1_000_000, 1_000_000)}.${1000 + t.uint_span(0, 8_999)}0") ?? fail std.NotFound {}
+        flag: t.bool()
+        body: draw_text(mut t)
+        note: if t.bool() { .Some(draw_text(mut t)) } else { .None }
+        token: pgkit.core.Uuid { bytes: token }
+        raw: pgkit.core.Bytes { bytes: t.bytes(20) }
+        seen_at: std.time.Timestamp { ns: t.int_span(-6_000_000_000_000_000, 6_000_000_000_000_000) * 1_000 }
+        born: pgkit.core.Date { days: t.int_span(-200_000, 200_000) }
+        doc: doc.finish()
+        tags: t.vec(4, draw_text)
+        counts: if t.bool() { .Some([std.i64.MIN, 0, std.i64.MAX]) } else { .None }
+    }
+}
+
+priv fn word(told: pg.QueryResult, row: u64, column: u64) -> str { pgkit.text_at(told, row, column) ?? "null" }
+
+priv fn draw_rows(from: i64, count: i64) -> Vec<pgkit.sample.EveryKind> fails { std.NotFound } {
+    let tape = std.tape.fresh(19)
+    let out: Vec<pgkit.sample.EveryKind> = []
+    for id in from..from + count { out.push(draw_row(mut tape, id)?) }
+    out
+}
+
+test "what PostgreSQL holds after COPY and INSERT is what the rows said" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let s = setup(server)?
+        defer s.close()
+        let rows = draw_rows(1, 1_500)?
+        assert s.insert_all(rows[..1_400])? == 1_400
+        for row in rows[1_400..] { assert s.insert<pgkit.sample.EveryKind, pgkit.sample.EveryKind>(row)? == row }
+        assert s.select<pgkit.sample.EveryKind>("ORDER BY id", [])? == rows
+        assert s.find(pgkit.sample.EveryKind.key(7))? == .Some(rows[6].clone())
+        assert s.find(pgkit.sample.EveryKind.key(0))? is .None
+        let told = s.query("SELECT to_json(body), to_json(tags), encode(raw, 'hex'), extract(epoch FROM seen_at)::numeric * 1000000, born - date '1970-01-01', doc->>'k', small + 0, to_json(note) FROM every_kind ORDER BY id", [])?
+        for i in 0u64..rows.len() {
+            let row = rows[i]
+            assert std.json.decode<str>(word(told, i, 0))? == row.body
+            assert std.json.decode<Vec<str>>(word(told, i, 1))? == row.tags
+            assert word(told, i, 2) == std.text.to_hex(row.raw.bytes)
+            assert std.num.parse_i64(word(told, i, 3).replace(".000000", ""))? * 1_000 == row.seen_at.ns
+            assert pgkit.cell<i64>(told, i, 4)? == .Some(row.born.days)
+            assert pgkit.text_at(told, i, 5) == row.doc.get("k")?.as_str()
+            assert pgkit.cell<i16>(told, i, 6)? == .Some(row.small)
+            assert pgkit.text_at(told, i, 7).is_none() == row.note.is_none()
+        }
+    }
+}
+
+test "defaults, generated columns, awkward names and conflicts" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let s = setup(server)?
+        defer s.close()
+        let plain: pgkit.sample.ShopOrder = s.insert(pgkit.sample.NewShopOrder {})?
+        assert plain.r#match == 1 && plain.mood == "calm" && plain.remark == .Some("none")
+        assert (Option.Some(plain.Unit_price)) == pgkit.core.Numeric.parse("1.5000")
+        assert plain.doubled == pgkit.core.Numeric.parse("3.0000")
+        assert s.insert_all<pgkit.sample.NewShopOrder>([.{ mood: .Some("it's busy") }, .{ remark: .Some("\\D") }])? == 2
+        let rest = s.select<pgkit.sample.ShopOrder>("WHERE t.mood = $$1 OR t.remark = $$2 ORDER BY 1", [pgkit.param("it's busy"), pgkit.param("\\D")])?
+        assert rest.len() == 2 && rest[0].remark == .Some("none") && rest[1].mood == "calm"
+
+        let day = pgkit.core.Date.from_civil(std.time.parse_date("2026-05-01")?)
+        let first = pgkit.sample.Tally { day, name: "a", amount: 1 }
+        assert s.insert_new(first)?
+        assert !s.insert_new(first)?
+        s.upsert_all<pgkit.sample.Tally>([.{ day, name: "a", amount: std.i64.MIN }, .{ day, name: "b", amount: 2 }])?
+        assert s.select<pgkit.sample.Tally>("ORDER BY name", [])?.map { t => t.amount } == [std.i64.MIN, 2]
+        let outside = pgkit.core.Date.from_civil(std.time.parse_date("2030-01-01")?)
+        assert (try s.upsert_all<pgkit.sample.Tally>([.{ day, name: "c", amount: 3 }, .{ day: outside, name: "c", amount: 3 }])).is_err()
+        assert s.trouble() == "23514"
+        assert (try s.insert_all<pgkit.sample.Tally>([.{ day, name: "d", amount: 3 }, first])).is_err()
+        assert s.trouble() == "23505"
+        assert s.is_usable()
+        assert s.select<pgkit.sample.Tally>("", [])?.len() == 2
+    }
+}
+
+test "a changed database is told apart from its schema file, and a new partition is not a change" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let s = setup(server)?
+        defer s.close()
+        let expected = pgkit.sample.schema_lines()
+        assert s.check_schema(expected)? == []
+        let _ = s.script("CREATE TABLE tally_2027 PARTITION OF tally FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')")?
+        assert s.check_schema(expected)? == []
+        let changes: Vec<(str, i64, i64)> = [
+            ("ALTER TABLE tally ALTER amount TYPE integer", 1, 1),
+            ("ALTER TABLE every_kind ALTER body DROP NOT NULL", 1, 1),
+            ("ALTER TABLE every_kind ADD COLUMN more text", 0, 1),
+            ("ALTER TABLE shop.\"Order\" ALTER mood SET DEFAULT 'it''s busy'", 1, 1),
+            ("ALTER TABLE shop.\"Order\" DISABLE TRIGGER keep", 1, 1),
+            ("DROP INDEX shop.order_mood", 1, 0),
+            ("ALTER TYPE shop.mood ADD VALUE 'gone'", 1, 1),
+            ("ALTER DOMAIN shop.price DROP CONSTRAINT price_check", 1, 0),
+            ("CREATE OR REPLACE FUNCTION shop.refuse() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'", 1, 1),
+            ("DROP VIEW shop.calm", 1, 0),
+            ("CREATE TABLE stray (a int)", 0, 2),
+        ]
+        for (change, missing, extra) in changes {
+            let before = s.check_schema(expected)?
+            let _ = s.script(change)?
+            let after = s.check_schema(expected)?
+            let gone = after.filter { d => d is .Missing(_) }.len().to_i64() - before.filter { d => d is .Missing(_) }.len().to_i64()
+            let come = after.filter { d => d is .Extra(_) }.len().to_i64() - before.filter { d => d is .Extra(_) }.len().to_i64()
+            assert "$change: $gone $come" == "$change: $missing $extra"
+        }
+    }
+}

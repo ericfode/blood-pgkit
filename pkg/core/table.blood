@@ -1,0 +1,117 @@
+namespace pgkit.core
+
+@derive(Eq, Show)
+pub struct ColumnDef {
+    pub name: str
+    pub generated: bool = false
+}
+
+@derive(Eq, Show)
+pub struct TableDef {
+    pub schema: str
+    pub name: str
+    pub columns: Vec<ColumnDef>
+    pub key: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum Cell { Default, Null, Text(str) }
+
+pub trait Insert {
+    fn into_table() -> TableDef
+    fn cells(x: Self) -> Vec<Cell>
+}
+
+pub trait Row {
+    fn table() -> TableDef
+    fn read(cells: [Option<str>]) -> Self fails { BadCell }
+}
+
+@derive(Eq, Show)
+pub struct Key<R> {
+    pub cells: Vec<str>
+    pub of: Option<R> = .None
+}
+
+pub fn given<T: Column>(value: T) -> Cell { .Text(Column.to_cell(value)) }
+
+pub fn nullable<T: Column>(value: Option<T>) -> Cell { if value is .Some(v) { given(v) } else { .Null } }
+
+pub fn defaulted<T: Column>(value: Option<T>) -> Cell { if value is .Some(v) { given(v) } else { .Default } }
+
+pub fn quote(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+pub fn TableDef.quoted(t: TableDef) -> str { "${quote(t.schema)}.${quote(t.name)}" }
+
+pub fn TableDef.names(t: TableDef) -> str { listed(t.columns.map { c => quote(c.name) }) }
+
+pub fn TableDef.written(t: TableDef) -> str { listed(t.columns.filter { c => !c.generated }.map { c => quote(c.name) }) }
+
+pub fn select_sql(t: TableDef, tail: str) -> str {
+    let names = listed(t.columns.map { c => "t.${quote(c.name)}" })
+    "SELECT $names FROM ${t.quoted()} AS t $tail"
+}
+
+pub fn by_key(t: TableDef) -> str {
+    let terms: Vec<str> = []
+    for name in t.key { terms.push("t.${quote(name)} = $$${terms.len() + 1}") }
+    "WHERE ${std.text.join(terms, " AND ")}"
+}
+
+pub fn insert_sql(t: TableDef, cells: [Cell]) -> str {
+    let marks: Vec<str> = []
+    let next: u64 = 1
+    for i in 0u64..t.columns.len() {
+        if t.columns[i].generated { continue }
+        if cells[i] is .Default {
+            marks.push("DEFAULT")
+        } else {
+            marks.push("$$$next")
+            next += 1
+        }
+    }
+    "INSERT INTO ${t.quoted()} (${t.written()}) VALUES (${listed(marks)})"
+}
+
+pub fn keep_old_sql() -> str { "ON CONFLICT DO NOTHING" }
+
+pub fn replace_sql(t: TableDef) -> str {
+    let sets: Vec<str> = []
+    for c in t.columns {
+        if !c.generated && !t.key.contains(c.name) { sets.push("${quote(c.name)} = excluded.${quote(c.name)}") }
+    }
+    let target = listed(t.key.map { name => quote(name) })
+    if sets.is_empty() { "ON CONFLICT ($target) DO NOTHING" } else { "ON CONFLICT ($target) DO UPDATE SET ${listed(sets)}" }
+}
+
+pub fn sent(t: TableDef, cells: [Cell]) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for i in 0u64..t.columns.len() {
+        if t.columns[i].generated { continue }
+        match cells[i] {
+            .Default => (),
+            .Null => out.push(.None),
+            .Text(text) => out.push(.Some(text.clone())),
+        }
+    }
+    out
+}
+
+pub fn copy_sql(t: TableDef) -> str { "COPY ${t.quoted()} (${t.written()}) FROM STDIN WITH (FORMAT text, DEFAULT '\\D')" }
+
+pub fn push_copy_line(mut out: str, t: TableDef, cells: [Cell]) {
+    let first = true
+    for i in 0u64..t.columns.len() {
+        if t.columns[i].generated { continue }
+        if !first { out.push("\t") }
+        first = false
+        match cells[i] {
+            .Default => out.push("\\D"),
+            .Null => out.push("\\N"),
+            .Text(text) => out.push(text.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")),
+        }
+    }
+    out.push("\n")
+}
+
+priv fn listed(items: Vec<str>) -> str { std.text.join(items, ", ") }

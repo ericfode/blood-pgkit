@@ -1,0 +1,36 @@
+namespace pgkit.core.column_tests
+
+priv fn reads<T: pgkit.core.Column>(text: str) -> bool { pgkit.core.Column.from_cell<T>(text).is_some() }
+
+test "text that is not of the column's type is refused, never guessed" {
+    assert !reads<i16>("32768") && !reads<i32>("1.0") && !reads<i64>("") && !reads<bool>("true")
+    assert !reads<pgkit.core.Numeric>("") && !reads<pgkit.core.Numeric>("1.2.3") && !reads<pgkit.core.Numeric>("1-") && !reads<pgkit.core.Numeric>("--1")
+    assert !reads<pgkit.core.Uuid>("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1") && !reads<pgkit.core.Uuid>("a0eebc999c0b-4ef8-bb6d-6bb9bd380a11-")
+    assert !reads<pgkit.core.Bytes>("\\x1") && !reads<pgkit.core.Bytes>("abc")
+    assert !reads<std.time.Timestamp>("2026-12-22 10:00:00+01") && !reads<std.time.Timestamp>("infinity") && !reads<std.time.Timestamp>("0044-03-15 00:00:00+00 BC")
+    assert !reads<pgkit.core.Date>("infinity")
+    for text in ["{NULL}", "{{1,2},{3,4}}", "{1", "1}", "{\"a}", "{a\"b}", "{,}", "{a,}", "{\"a\"b}", "[0:1]={1,2}"] { assert !reads<Vec<str>>(text) }
+}
+
+test "array text in PostgreSQL's own form is read" {
+    assert pgkit.core.Column.from_cell<Vec<str>>("{}") == .Some([])
+    assert pgkit.core.Column.from_cell<Vec<str>>("{\"NULL\",\"\",a b,\"c,d\",\"e\\\\f\\\"\"}") == .Some(["NULL", "", "a b", "c,d", "e\\f\""])
+    assert pgkit.core.Column.from_cell<Vec<i32>>("{1,-2}") == .Some([1, -2])
+}
+
+test "a missing cell or a NULL names the column" {
+    let empty: Vec<Option<str>> = [.None]
+    assert pgkit.core.optional<i64>(empty, 0, "a")? is .None
+    assert (try pgkit.core.required<i64>(empty, 0, "a")) is .Err(pgkit.core.BadCell { column: "a", .. })
+    assert (try pgkit.core.optional<i64>(empty, 1, "b")) is .Err(pgkit.core.BadCell { column: "b", .. })
+}
+
+test "statements quote every name and leave out generated columns" {
+    let t = pgkit.core.TableDef { schema: "s", name: "a\"b", columns: [.{ name: "id", generated: true }, .{ name: "x" }, .{ name: "y" }], key: ["x"] }
+    assert pgkit.core.insert_sql(t, [.Default, .Text("1"), .Default]) == "INSERT INTO \"s\".\"a\"\"b\" (\"x\", \"y\") VALUES ($$1, DEFAULT)"
+    assert pgkit.core.replace_sql(t) == "ON CONFLICT (\"x\") DO UPDATE SET \"y\" = excluded.\"y\""
+    assert pgkit.core.by_key(t) == "WHERE t.\"x\" = $$1"
+    let line: str = ""
+    pgkit.core.push_copy_line(mut line, t, [.Default, .Text("\\N\t"), .Null])
+    assert line == "\\\\N\\t\t\\N\n"
+}

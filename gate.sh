@@ -17,6 +17,7 @@ fi
 sweep() { docker ps -aq --filter label=pgkit.scratch | xargs -r docker rm -fv >/dev/null; }
 trap sweep EXIT
 
+blood run pgkit.generate.main -- --check pkg/pgkit/sample.sql pkg/pgkit/sample_tests.blood pgkit.sample
 blood test
 blood check
 blood lint >/dev/null
