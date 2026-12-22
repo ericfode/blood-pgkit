@@ -1,0 +1,40 @@
+namespace pgkit.core
+
+@derive(Eq, Show)
+pub enum Reply {
+    Tag(str)
+    Refused { severity: str, code: str }
+    Lost
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Committed, NotCommitted, InDoubt }
+
+@derive(Copy, Eq, Show)
+pub enum XactStatus { Running, Committed, Aborted, NotAssigned, Forgotten }
+
+@derive(Copy, Eq, Show)
+pub enum Settled { Committed, NotCommitted, StillRunning, CannotTell }
+
+pub fn judge_reply(reply: Reply, session_usable: bool) -> Verdict {
+    match reply {
+        .Tag(tag) => if tag == "COMMIT" { .Committed } else if tag == "ROLLBACK" { .NotCommitted } else { .InDoubt },
+        .Refused { severity, code } => {
+            if session_usable && severity == "ERROR" && !leaves_doubt(code) { .NotCommitted } else { .InDoubt }
+        },
+        .Lost => .InDoubt,
+    }
+}
+
+pub fn judge_status(status: XactStatus, same_history: bool) -> Settled {
+    match status {
+        .Aborted | .NotAssigned => .NotCommitted,
+        .Forgotten => .CannotTell,
+        .Committed => if same_history { .Committed } else { .CannotTell },
+        .Running => if same_history { .StillRunning } else { .NotCommitted },
+    }
+}
+
+pub fn is_worth_repeating(code: str) -> bool { code == "40001" || code == "40P01" }
+
+priv fn leaves_doubt(code: str) -> bool { code == "08007" || code == "40003" }
