@@ -10,14 +10,16 @@ PostgreSQL for [Blood](https://github.com/anomalyco/blood) programs, on top of B
 | `pgkit.generate` | as `pgkit.scratch`, and standard output | program that turns a schema file into Blood types |
 | `pgkit.scratch` | clock, environment, files, network, processes | `start`, `Server.stop`: a throwaway PostgreSQL 19 in Docker for tests |
 
-Your package lists both `pgkit` and `pg`, because parameters and errors are `pg` types. Then run `blood pkg lock`.
+Your package lists `pg` because parameters and errors are its types, and `pgkit.core` if you use typed rows. Then run `blood pkg lock`.
 
 ```blood
 deps: [
     Dep { name: "pgkit", source: .Git { url: "https://github.com/ericfode/blood-pgkit.git", rev: "<commit>", path: "pkg/pgkit" }, caps: [.Clock, .Fs, .Net, .Random] }
+    Dep { name: "pgkit.core", source: .Git { url: "https://github.com/ericfode/blood-pgkit.git", rev: "<commit>", path: "pkg/core" }, caps: [] }
     Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
 ]
 grants: [
+    Grant { via: ["pgkit", "schedule"], caps: [.Clock] }
     Grant { via: ["pg", "tls"], caps: [.Fs] }
     Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
 ]
@@ -58,7 +60,7 @@ Write your tables as SQL, then generate their types from a checkout of this repo
 blood run pgkit.generate.main -- schema.sql pkg/tables/tables.blood app.tables
 ```
 
-Commit the output. Run the same command with `--check` in your gate, and it fails when the output is out of date. The package that holds the output needs only `Dep { name: "pgkit.core", caps: [] }`.
+Commit the output. Run the same command with `--check` in your gate, and it fails when the output is out of date. The package that holds the output needs only the `pgkit.core` line.
 
 ```blood
 let note: app.tables.Note = s.insert(app.tables.NewNote { body: "hello" })?
