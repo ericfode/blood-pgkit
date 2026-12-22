@@ -1,0 +1,7 @@
+Workspace {
+    members: ["pkg/*"]
+    grants: [
+        Grant { via: ["pg", "tls"], caps: [.Fs] }
+        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

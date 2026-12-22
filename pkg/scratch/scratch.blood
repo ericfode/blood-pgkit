@@ -1,0 +1,107 @@
+namespace pgkit.scratch
+
+pub struct Options {
+    pub image: str = "postgres:19-alpine"
+    pub database: str = "scratch"
+    pub durable: bool = false
+    pub settings: Vec<(str, str)> = []
+    pub ready_within_ms: u64 = 60_000
+}
+
+pub linear struct Server {
+    priv dir: std.r#test.TempDir
+    priv container: str
+    priv database: str
+}
+
+@derive(Eq, Show)
+pub struct Failed { pub why: str }
+
+pub const SUPERUSER: str = "postgres"
+pub const PORT: u16 = 5432
+
+pub fn start(options: Options) -> Server needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let dir = try { std.r#test.TempDir.with_prefix("pgkit")? } catch { e => fail Failed { why: "no temporary directory: ${e.kind}" } }
+    let started: Result<str, Failed> = try { .Ok(launch(dir.path(), options)?) } catch { e => .Err(e) }
+    match move started {
+        .Ok(container) => Server { dir: move dir, container, database: options.database.clone() },
+        .Err(e) => {
+            discard(move dir)
+            fail e
+        },
+    }
+}
+
+pub fn Server.socket_dir(s: Server) -> str { s.dir.path().clone() }
+
+pub fn Server.database(s: Server) -> str { s.database.clone() }
+
+pub fn Server.run(s: Server, argv: Vec<str>) -> str needs { std.sys.Process } fails { Failed } {
+    let args: Vec<str> = ["exec", s.container.clone()]
+    args.append_cloned(argv)
+    docker(move args)?
+}
+
+pub fn Server.sql(s: Server, script: str) -> str needs { std.sys.Process } fails { Failed } {
+    s.run(["psql", "-U", SUPERUSER.clone(), "-d", s.database.clone(), "-v", "ON_ERROR_STOP=1", "-Atqc", script.clone()])?
+}
+
+pub fn Server.load(s: Server, sql_file: str) needs { std.sys.Process } fails { Failed } {
+    let _ = docker(["cp", sql_file.clone(), "${s.container}:/tmp/load.sql"])?
+    let _ = s.run(["psql", "-U", SUPERUSER.clone(), "-d", s.database.clone(), "-v", "ON_ERROR_STOP=1", "-qf", "/tmp/load.sql"])?
+}
+
+pub fn Server.wait_ready(s: Server, within_ms: u64) needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    await_ready(s.container, within_ms)?
+}
+
+pub fn Server.stop(move s: Server) needs { std.sys.Fs, std.sys.Process } {
+    let Server { dir, container, .. } = move s
+    let _ = try docker(["rm", "-f", "-v", move container])
+    discard(move dir)
+}
+
+priv fn launch(dir: str, options: Options) -> str needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    let _ = run("chmod", ["0777", dir.clone()])?
+    let args: Vec<str> = [
+        "run", "-d", "--label", "pgkit.scratch", "--tmpfs", "/var/lib/postgresql",
+        "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_DB=${options.database}",
+        "-v", "$dir:/var/run/postgresql", options.image.clone(),
+    ]
+    if !options.durable {
+        args.push("-c")
+        args.push("fsync=off")
+    }
+    for (name, value) in options.settings {
+        args.push("-c")
+        args.push("$name=$value")
+    }
+    let container = docker(move args)?.trim()
+    let ready: Result<(), Failed> = try { .Ok(await_ready(container, options.ready_within_ms)?) } catch { e => .Err(e) }
+    if ready is .Err(e) {
+        let _ = try docker(["rm", "-f", "-v", container.clone()])
+        fail Failed { why: e.why.clone() }
+    }
+    container
+}
+
+priv fn await_ready(container: str, within_ms: u64) needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    let give_up = std.sys.Clock.now() + within_ms * 1_000_000
+    while (try docker(["exec", container.clone(), "pg_isready", "-q", "-h", "127.0.0.1", "-U", SUPERUSER.clone()])).is_err() {
+        if std.sys.Clock.now() > give_up { fail Failed { why: "PostgreSQL was not ready within $within_ms ms" } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn docker(move args: Vec<str>) -> str needs { std.sys.Process } fails { Failed } { run("docker", move args)? }
+
+priv fn run(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { Failed } {
+    let command = std.sys.command(program)
+    command.args = move args
+    try { std.sys.Process.run(command)?.stdout.clone() } catch {
+        std.sys.IoError { kind, .. } => fail Failed { why: "cannot run $program: $kind" },
+        std.sys.Nonzero { output } => fail Failed { why: "$program failed: ${output.stderr}" },
+    }
+}
+
+priv fn discard(move dir: std.r#test.TempDir) needs { std.sys.Fs } { std.r#test.TempDir.close_quiet(move dir) }

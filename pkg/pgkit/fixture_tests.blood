@@ -1,0 +1,55 @@
+namespace pgkit.fixture
+
+pub fn target(server: pgkit.scratch.Server) -> pgkit.Target {
+    pgkit.Target {
+        place: .Socket { dir: server.socket_dir(), port: pgkit.scratch.PORT }
+        user: pgkit.scratch.SUPERUSER.clone()
+        database: server.database()
+    }
+}
+
+pub fn one(result: pg.QueryResult) -> str { pgkit.text_at(result, 0, 0) ?? "null" }
+
+@derive(Copy, Eq)
+pub enum Cut { Never, BeforeCommit, AfterCommit, Done { fd: i32 } }
+
+pub layer CutLine(state: std.sync.Shared<std.sync.Mutex<Cut>>): std.sys.Net needs { std.sys.Net } {
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if goes_out(state, fd, bytes)? { std.sys.Net.send(fd, bytes)? }
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        if goes_out(state, fd, a)? { std.sys.Net.send_vectored2(fd, a, b)? } else { a.len() + b.len() }
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        refuse_when_cut(state, fd)?
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        refuse_when_cut(state, fd)?
+        std.sys.Net.readable(fd)?
+    }
+    ..
+}
+
+priv fn current(state: std.sync.Shared<std.sync.Mutex<Cut>>) -> Cut { state.with_mutex { mut c => c } }
+
+priv fn refuse_when_cut(state: std.sync.Shared<std.sync.Mutex<Cut>>, fd: std.os.Fd) fails { std.sys.IoError } {
+    if current(state) is .Done { fd: cut } && cut == fd.borrow().raw_fd() { fail std.sys.io_of(std.os.ECONNRESET, "cut") }
+}
+
+priv fn goes_out(state: std.sync.Shared<std.sync.Mutex<Cut>>, fd: std.os.Fd, bytes: [u8]) -> bool fails { std.sys.IoError } {
+    refuse_when_cut(state, fd)?
+    let mode = current(state)
+    if !is_commit(bytes) || mode is .Never | .Done { .. } { return true }
+    let raw = fd.borrow().raw_fd()
+    state.with_mutex { mut c => c = .Done { fd: raw } }
+    mode is .AfterCommit
+}
+
+priv fn is_commit(bytes: [u8]) -> bool { bytes.len() >= 11 && bytes[5..11] == b"COMMIT"[..] }
+
+pub fn whoami() -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("id")
+    command.args = ["-un"]
+    std.sys.Process.run(command)?.stdout.trim()
+}

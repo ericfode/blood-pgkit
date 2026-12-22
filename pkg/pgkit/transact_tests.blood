@@ -1,0 +1,129 @@
+namespace pgkit.transact_tests
+
+priv fn rows(mut s: pgkit.Session) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    pgkit.fixture.one(s.query("SELECT count(*) FROM t", [])?)
+}
+
+test "limits are in force as soon as a session opens" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let s = pgkit.open(pgkit.fixture.target(server))?
+        defer s.close()
+        let shown: Vec<str> = []
+        for r in s.script("SHOW statement_timeout; SHOW lock_timeout; SHOW idle_in_transaction_session_timeout")? {
+            shown.push(pgkit.fixture.one(r))
+        }
+        assert shown == ["1min", "10s", "30s"]
+    }
+}
+
+test "a transaction commits its work or leaves none of it" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let s = pgkit.open(pgkit.fixture.target(server))?
+        defer s.close()
+        let _ = s.script("CREATE TABLE t(a int UNIQUE DEFERRABLE INITIALLY DEFERRED)")?
+        let kept = pgkit.transact(mut s, .{}) { mut tx => tx.exec("INSERT INTO t VALUES ($$1)", [pg.Param.text("1")])? }?
+        assert kept is .Committed(1)
+        let refused = try pgkit.transact(mut s, .{}) { mut tx => tx.exec("INSERT INTO t VALUES (2), (1)", [])? }
+        assert refused is .Err(.Server(_))
+        let stopped = try pgkit.transact(mut s, .{}) { mut tx =>
+            let _ = tx.exec("INSERT INTO t VALUES (3)", [])?
+            let _ = tx.exec("SELECT 1/0", [])?
+        }
+        assert stopped.is_err()
+        let ended = try pgkit.transact(mut s, .{}) { mut tx => let _ = tx.script("ROLLBACK")? }
+        assert ended.is_err()
+        assert rows(mut s)? == "1"
+        assert s.is_usable()
+    }
+}
+
+test "a lost line at COMMIT is in doubt, and a new session settles which way it went" {
+    let state = std.sync.Shared.new_mutex<pgkit.fixture.Cut>(.Never)
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Host, pgkit.fixture.CutLine(state) } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let clean = pgkit.open(pgkit.fixture.target(server))?
+        defer clean.close()
+        let _ = clean.script("CREATE TABLE t(a int)")?
+        let settled: u64 = 0
+        for (cut, at_once, at_last) in [
+            (pgkit.fixture.Cut.AfterCommit, pgkit.core.Settled.Committed, pgkit.core.Settled.Committed),
+            (pgkit.fixture.Cut.BeforeCommit, pgkit.core.Settled.StillRunning, pgkit.core.Settled.NotCommitted),
+        ] {
+            state.with_mutex { mut c => c = cut }
+            let doubt = {
+                let s = pgkit.open(pgkit.fixture.target(server))?
+                defer s.close()
+                let out = pgkit.transact(mut s, .{}) { mut tx => tx.exec("INSERT INTO t VALUES (1)", [])? }?
+                assert !s.is_usable()
+                let .InDoubt { doubt, .. } = out else { return }
+                std.sys.Clock.sleep(std.time.millis(200))
+                assert pgkit.settle(mut clean, doubt)? == at_once
+                doubt.clone()
+            }
+            std.sys.Clock.sleep(std.time.millis(200))
+            assert pgkit.settle(mut clean, doubt)? == at_last
+            settled += 1
+        }
+        assert settled == 2
+        assert rows(mut clean)? == "1"
+    }
+}
+
+test "after a server crash a reused transaction number is never taken for ours" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{ durable: true })?
+        defer server.stop()
+        let _ = server.sql("CREATE TABLE t(a int)")?
+        let doubt = {
+            let s = pgkit.open(pgkit.fixture.target(server))?
+            defer s.close()
+            let _ = s.script("BEGIN")?
+            let answer = s.query("SELECT pg_current_xact_id()::text", [])?
+            let xid = pgkit.fixture.one(answer)
+            let _ = s.exec("INSERT INTO t VALUES (1)", [])?
+            let crash = try s.script("COPY (SELECT 1) TO PROGRAM 'kill -9 $$PPID; sleep 1'")
+            assert crash.is_err()
+            pgkit.Doubt { xid, history: s.history() }
+        }
+        server.wait_ready(20_000)?
+        let s = pgkit.open(pgkit.fixture.target(server))?
+        defer s.close()
+        let next = pgkit.transact(mut s, .{}) { mut tx => pgkit.fixture.one(tx.query("SELECT pg_current_xact_id()::text", [])?) }?
+        assert next is .Committed(_)
+        if next is .Committed(xid) { assert xid == doubt.xid }
+        assert s.history() != doubt.history
+        assert pgkit.settle(mut s, doubt)? is .CannotTell
+        assert pgkit.settle(mut s, pgkit.Doubt { xid: "999999", history: s.history() })? is .NotCommitted
+    }
+}
+
+test "peer sign-in needs no password and refuses another role" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let me = pgkit.fixture.whoami()?
+        let _ = server.sql("CREATE ROLE \"$me\" LOGIN")?
+        let _ = server.run(["sh", "-c", "echo 'local all all peer' > /var/lib/postgresql/19/docker/pg_hba.conf"])?
+        let _ = server.sql("SELECT pg_reload_conf()") ?? ""
+        std.sys.Clock.sleep(std.time.millis(500))
+        let wanted = pgkit.fixture.target(server)
+        wanted.user = me.clone()
+        let s = pgkit.open(wanted)?
+        defer s.close()
+        assert pgkit.fixture.one(s.query("SELECT session_user::text", [])?) == me
+        let other = try pgkit.open(pgkit.fixture.target(server))
+        match move other {
+            .Ok(open) => {
+                open.close()
+                assert false
+            },
+            .Err(e) => { assert e is .Server(_) },
+        }
+    }
+}

@@ -1,0 +1,85 @@
+namespace pgkit
+
+@derive(Eq, Show)
+pub struct Doubt {
+    pub xid: str
+    pub history: str
+}
+
+pub enum Outcome<T> {
+    Committed(T)
+    InDoubt { value: T, doubt: Doubt }
+}
+
+pub fn transact<T>(
+    mut s: Session,
+    options: pg.TxOptions,
+    body: (mut Session) -> T from { body } fails E,
+) -> Outcome<T> needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+    let xid = begin(mut s, options)?
+    let finished = false
+    defer { if !finished { abandon(mut s) } }
+    let value = body(mut s)?
+    let verdict = commit(mut s, options.read_only)?
+    finished = true
+    match verdict {
+        .Committed => .Committed(move value),
+        _ => .InDoubt { value: move value, doubt: Doubt { xid, history: s.history.clone() } },
+    }
+}
+
+pub fn settle(mut s: Session, doubt: Doubt) -> pgkit.core.Settled needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let status: pgkit.core.XactStatus = try {
+        let answer = s.conn.query("SELECT pg_catalog.pg_xact_status($$1::xid8)", [pg.Param.text(doubt.xid)], 0, .None)?
+        match text_at(answer, 0, 0) {
+            .None => .Forgotten,
+            .Some(word) => if word == "committed" { .Committed } else if word == "aborted" { .Aborted } else { .Running },
+        }
+    } catch {
+        pg.Error.Server(e) if e.code == "22023" => .NotAssigned,
+        e => fail e,
+    }
+    pgkit.core.judge_status(status, s.history == doubt.history && doubt.history != "")
+}
+
+priv fn begin(mut s: Session, options: pg.TxOptions) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if s.conn.is_closed() { fail .Closed }
+    if !(s.conn.tx_status() is .Idle) { fail .Protocol("a transaction is already open on this session") }
+    let _ = s.conn.simple_query(pg.format_begin_sql(options))?
+    if options.read_only { return "" }
+    let answer = try { s.conn.query("SELECT pg_catalog.pg_current_xact_id()::text", [], 1, .Auto)? } catch {
+        e => {
+            abandon(mut s)
+            fail e
+        },
+    }
+    text_at(answer, 0, 0) ?? ""
+}
+
+priv fn commit(mut s: Session, read_only: bool) -> pgkit.core.Verdict needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if s.conn.is_closed() { fail .Closed }
+    match s.conn.tx_status() {
+        .InTx => (),
+        .Failed => fail .Protocol("a statement in this transaction failed, so it cannot commit"),
+        .Idle => fail .Protocol("the transaction was ended inside its own body"),
+    }
+    let answer: Result<Vec<pg.QueryResult>, pg.Error> = try s.conn.simple_query("COMMIT")
+    let reply: pgkit.core.Reply = match answer {
+        .Ok(results) => if results.get_view(0) is .Some(first) { .Tag(first.command_tag.clone()) } else { .Lost },
+        .Err(.Server(e)) => .Refused { severity: e.severity.clone(), code: e.code.clone() },
+        .Err(_) => .Lost,
+    }
+    let verdict = pgkit.core.judge_reply(reply, s.is_usable())
+    if verdict is .NotCommitted || (read_only && verdict is .InDoubt) {
+        match move answer {
+            .Err(e) => fail e,
+            .Ok(_) => fail .Protocol("the server rolled the transaction back at COMMIT"),
+        }
+    }
+    verdict
+}
+
+priv fn abandon(mut s: Session) needs { std.sys.Net, std.sys.Poll } {
+    if s.conn.is_closed() || s.conn.tx_status() is .Idle { return }
+    let _ = try s.conn.simple_query("ROLLBACK")
+}

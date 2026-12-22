@@ -1,0 +1,24 @@
+namespace pgkit.core
+
+@derive(Eq, Show)
+pub struct Limits {
+    pub statement_ms: Option<u64> = .Some(60_000)
+    pub lock_ms: Option<u64> = .Some(10_000)
+    pub idle_in_transaction_ms: Option<u64> = .Some(30_000)
+    pub transaction_ms: Option<u64> = .None
+    pub settings: Vec<(str, str)> = []
+}
+
+pub fn Limits.pairs(limits: Limits) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    push_ms(mut out, "statement_timeout", limits.statement_ms)
+    push_ms(mut out, "lock_timeout", limits.lock_ms)
+    push_ms(mut out, "idle_in_transaction_session_timeout", limits.idle_in_transaction_ms)
+    push_ms(mut out, "transaction_timeout", limits.transaction_ms)
+    for pair in limits.settings { out.push(pair.clone()) }
+    out
+}
+
+priv fn push_ms(mut out: Vec<(str, str)>, name: str, value: Option<u64>) {
+    if value is .Some(ms) { out.push((name.clone(), "${ms}ms")) }
+}

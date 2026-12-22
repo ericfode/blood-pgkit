@@ -1,0 +1,99 @@
+namespace pgkit
+
+pub enum Place {
+    Socket { dir: str, port: u16 }
+    Tcp { host: str, port: u16, sslmode: pg.SslMode }
+}
+
+pub struct Target {
+    pub place: Place
+    pub user: str
+    pub database: str
+    pub password: str = ""
+    pub application_name: str = ""
+    pub connect_timeout_ms: u64 = 10_000
+    pub limits: pgkit.core.Limits = pgkit.core.Limits {}
+}
+
+pub linear struct Session {
+    pub conn: pg.Conn
+    priv history: str
+}
+
+pub fn open(target: Target) -> Session needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let conn = dial(target)?
+    let ready: Result<str, pg.Error> = try { .Ok(prepare(mut conn, target.limits)?) } catch { e => .Err(e) }
+    match move ready {
+        .Ok(history) => Session { conn: move conn, history },
+        .Err(e) => {
+            conn.close()
+            fail e
+        },
+    }
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll } {
+    let Session { conn, .. } = move s
+    conn.close()
+}
+
+pub fn Session.query(mut s: Session, sql: str, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    s.conn.query(sql, params, statement_id(sql), .Auto)?
+}
+
+pub fn Session.exec(mut s: Session, sql: str, params: [pg.Param]) -> i64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    s.conn.exec(sql, params, statement_id(sql), .Auto)?
+}
+
+pub fn Session.script(mut s: Session, sql: str) -> Vec<pg.QueryResult> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    s.conn.simple_query(sql)?
+}
+
+pub fn Session.is_usable(s: Session) -> bool { !s.conn.is_closed() && s.conn.tx_status() is .Idle }
+
+pub fn Session.history(s: Session) -> str { s.history.clone() }
+
+priv fn statement_id(sql: str) -> u64 { std.num.max(std.hash.xxh64(sql, 0), 1) }
+
+priv fn dial(target: Target) -> pg.Conn needs { std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    match target.place {
+        .Tcp { host, port, sslmode } => pg.connect(config(target, host, port, sslmode))?,
+        .Socket { dir, port } => {
+            let path = "$dir/.s.PGSQL.${port.to_u64()}"
+            let fd = try { std.sys.Unix.connect(path)? } catch {
+                std.sys.IoError { kind, .. } => fail pg.Error.Io("cannot connect to $path: $kind"),
+            }
+            pg.connect_with_stream(config(target, "localhost", port, .Disable), pg.TcpTransport.new(move fd))?
+        },
+    }
+}
+
+priv fn config(target: Target, host: str, port: u16, sslmode: pg.SslMode) -> pg.Config {
+    pg.Config {
+        host: host.clone()
+        port
+        sslmode
+        user: target.user.clone()
+        password: target.password.clone()
+        database: target.database.clone()
+        application_name: target.application_name.clone()
+        connect_timeout_ms: target.connect_timeout_ms
+    }
+}
+
+priv const HISTORY: str = "SELECT extract(epoch FROM stats_reset)::text FROM pg_catalog.pg_stat_bgwriter"
+
+priv fn prepare(mut conn: pg.Conn, limits: pgkit.core.Limits) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    for (name, value) in limits.pairs() {
+        let _ = conn.query("SELECT pg_catalog.set_config($$1, $$2, false)", [pg.Param.text(name), pg.Param.text(value)], 0, .None)?
+    }
+    let answer = conn.query(HISTORY, [], 0, .None)?
+    text_at(answer, 0, 0) ?? ""
+}
+
+pub fn text_at(result: pg.QueryResult, row: u64, column: u64) -> Option<str> {
+    let .Some(cells) = result.rows.get_view(row) else { return .None }
+    let .Some(cell) = cells.get_view(column) else { return .None }
+    let .Some(bytes) = cell else { return .None }
+    (try std.bytes.to_str(bytes)).ok()
+}

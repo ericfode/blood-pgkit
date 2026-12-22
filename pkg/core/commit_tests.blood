@@ -1,0 +1,176 @@
+namespace pgkit.core.commit_tests
+
+@derive(Copy, Eq)
+priv enum Bug { None, LostMeansUndone, RunningMeansUndone, HistoryIgnored, FatalMeansUndone, TagUnread }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Ours { Open, Applied, Undone, Erased }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Number { Ours, Free, TakenOpen, TakenApplied, TakenUndone }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Answer { None, Committed, RolledBack, Error, Fatal }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Client { Working, Waiting, InDoubt, Applied, Undone, Unsure }
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct World {
+    priv ours: Ours
+    priv number: Number
+    priv asked: bool
+    priv answer: Answer
+    priv line: bool
+    priv crashed: bool
+    priv client: Client
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Act { Ask, Apply, Refuse, RollBack, DieBefore, DieAfter, Read, Cut, Crash, TakeNumber, OtherApplies, OtherUndone, Settle }
+
+@derive(Copy)
+priv struct Commits { priv bug: Bug }
+
+impl verify.Named<Act> for Commits {
+    fn action_name(m: Commits, a: Act) -> str {
+        match a {
+            .Ask => "ask", .Apply => "apply", .Refuse => "refuse", .RollBack => "roll_back", .DieBefore => "die_before",
+            .DieAfter => "die_after", .Read => "read", .Cut => "cut", .Crash => "crash", .TakeNumber => "take_number",
+            .OtherApplies => "other_applies", .OtherUndone => "other_undone", .Settle => "settle",
+        }
+    }
+}
+
+priv fn heard(bug: Bug, w: World) -> pgkit.core.Verdict {
+    let reply: pgkit.core.Reply = match w.answer {
+        .Committed => .Tag("COMMIT"),
+        .RolledBack => .Tag(if bug is .TagUnread { "COMMIT" } else { "ROLLBACK" }),
+        .Error => .Refused { severity: "ERROR", code: "23505" },
+        .Fatal => .Refused { severity: if bug is .FatalMeansUndone { "ERROR" } else { "FATAL" }, code: "57P01" },
+        .None => .Lost,
+    }
+    let verdict = pgkit.core.judge_reply(reply, w.line || bug is .FatalMeansUndone)
+    if verdict is .InDoubt && bug is .LostMeansUndone { .NotCommitted } else { verdict }
+}
+
+priv fn looked_up(bug: Bug, w: World) -> pgkit.core.Settled {
+    let status: pgkit.core.XactStatus = match w.number {
+        .Ours => match w.ours { .Open => .Running, .Applied => .Committed, .Undone => .Aborted, .Erased => .NotAssigned },
+        .Free => .NotAssigned,
+        .TakenOpen => .Running,
+        .TakenApplied => .Committed,
+        .TakenUndone => .Aborted,
+    }
+    let settled = pgkit.core.judge_status(status, !w.crashed || bug is .HistoryIgnored)
+    if settled is .StillRunning && bug is .RunningMeansUndone { .NotCommitted } else { settled }
+}
+
+impl verify.Model<World, Act> for Commits {
+    fn init(m: Commits, mut out: Vec<World>) {
+        out.push(World { ours: .Open, number: .Ours, asked: false, answer: .None, line: true, crashed: false, client: .Working })
+    }
+
+    fn actions(m: Commits, w: World, mut out: Vec<Act>) {
+        for a in [Act.Ask, .Apply, .Refuse, .RollBack, .DieBefore, .DieAfter, .Read, .Cut, .Crash, .TakeNumber, .OtherApplies, .OtherUndone, .Settle] { out.push(a) }
+    }
+
+    fn step(m: Commits, w: World, a: Act) -> Option<World> {
+        let n = w
+        let deciding = w.asked && w.ours is .Open
+        match a {
+            .Ask => {
+                if !(w.client is .Working) || !w.line || w.asked { return .None }
+                n.asked = true
+                n.client = .Waiting
+            },
+            .Apply => {
+                if !deciding { return .None }
+                n.ours = .Applied
+                if w.line { n.answer = .Committed }
+            },
+            .Refuse => {
+                if !deciding { return .None }
+                n.ours = .Undone
+                if w.line { n.answer = .Error }
+            },
+            .RollBack => {
+                if !deciding { return .None }
+                n.ours = .Undone
+                if w.line { n.answer = .RolledBack }
+            },
+            .DieBefore => {
+                if !deciding || !w.line { return .None }
+                n.ours = .Undone
+                n.answer = .Fatal
+                n.line = false
+            },
+            .DieAfter => {
+                if !deciding || !w.line { return .None }
+                n.ours = .Applied
+                n.answer = .Fatal
+                n.line = false
+            },
+            .Read => {
+                if !(w.client is .Waiting) || (w.answer is .None && w.line) { return .None }
+                n.client = match heard(m.bug, w) { .Committed => .Applied, .NotCommitted => .Undone, .InDoubt => .InDoubt }
+            },
+            .Cut => {
+                if !w.line || !w.asked { return .None }
+                n.line = false
+                n.answer = .None
+            },
+            .Crash => {
+                if w.crashed || !w.asked { return .None }
+                n.crashed = true
+                n.line = false
+                n.answer = .None
+                if w.ours is .Open {
+                    n.ours = .Erased
+                    n.number = .Free
+                }
+            },
+            .TakeNumber => {
+                if !(w.number is .Free) { return .None }
+                n.number = .TakenOpen
+            },
+            .OtherApplies => {
+                if !(w.number is .TakenOpen) { return .None }
+                n.number = .TakenApplied
+            },
+            .OtherUndone => {
+                if !(w.number is .TakenOpen) { return .None }
+                n.number = .TakenUndone
+            },
+            .Settle => {
+                if !(w.client is .InDoubt) { return .None }
+                match looked_up(m.bug, w) {
+                    .Committed => n.client = .Applied,
+                    .NotCommitted => n.client = .Undone,
+                    .CannotTell => n.client = .Unsure,
+                    .StillRunning => return .None,
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(m: Commits, w: World, mut out: Vec<verify.FailureId>) {
+        if w.client is .Applied && !(w.ours is .Applied) { out.push(verify.FailureId.invariant("said committed", .Custom("wrong"))) }
+        if w.client is .Undone && !(w.ours is .Undone | .Erased) { out.push(verify.FailureId.invariant("said not committed", .Custom("wrong"))) }
+        if w.client is .Unsure && !w.crashed { out.push(verify.FailureId.invariant("unsure without a crash", .Custom("wrong"))) }
+    }
+}
+
+priv fn explored(bug: Bug) -> verify.Proof<Act> {
+    let spec = verify.spec<Commits, World, Act>(Commits { bug })
+    spec.try_explore(.{ name: "commits" }).verdict
+}
+
+test "a commit is never reported wrongly, whatever the line and the server do" { explored(.None).assert_proved() }
+
+test "every shortcut in judging a commit is caught" {
+    for bug in [Bug.LostMeansUndone, .RunningMeansUndone, .HistoryIgnored, .FatalMeansUndone, .TagUnread] {
+        assert explored(bug) is .Violated { .. }
+    }
+}
