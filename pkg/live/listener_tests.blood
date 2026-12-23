@@ -1,10 +1,10 @@
-namespace pgkit.listener_tests
+namespace pgkit.live.listener_tests
 
 test "a listener rereads after every connection and hears each note while connected" {
     provide { std.sys.Host } {
         let server = pgkit.scratch.start(.{})?
         defer server.stop()
-        let l = pgkit.listen(pgkit.fixture.target(server), ["orders", "Mixed Case"])
+        let l = pgkit.listen(pgkit.live.fixture.target(server), ["orders", "Mixed Case"])
         defer l.close()
         assert l.next(5_000) is .Reread
         assert l.next(50) is .Nothing
@@ -22,7 +22,7 @@ test "a listener waits out a server that is down" {
     provide { std.sys.Host } {
         let server = pgkit.scratch.start(.{})?
         defer server.stop()
-        let away = pgkit.fixture.target(server)
+        let away = pgkit.live.fixture.target(server)
         away.place = .Socket { dir: "/nonexistent", port: 5432 }
         let l = pgkit.listen(move away, ["orders"])
         defer l.close()

@@ -9,6 +9,7 @@ PostgreSQL for [Blood](https://github.com/anomalyco/blood) programs, on top of B
 | `pgkit.schema` | nothing | `render`: Blood source for a set of tables |
 | `pgkit.generate` | as `pgkit.scratch`, and standard output | program that turns a schema file into Blood types |
 | `pgkit.scratch` | clock, environment, files, network, processes | `start`, `Server.stop`: a throwaway PostgreSQL 19 in Docker for tests |
+| `pgkit.live` | its tests only: clock, environment, files, network, processes, random | the tests that need PostgreSQL, apart so that a copy of `pgkit` and `pgkit.core` tests without Docker |
 
 Your package lists `pg` because parameters and errors are its types, and `pgkit.core` if you use typed rows. Then run `blood pkg lock`.
 

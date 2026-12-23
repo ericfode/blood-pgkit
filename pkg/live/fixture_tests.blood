@@ -1,4 +1,4 @@
-namespace pgkit.fixture
+namespace pgkit.live.fixture
 
 pub fn target(server: pgkit.scratch.Server) -> pgkit.Target {
     pgkit.Target {

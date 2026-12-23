@@ -1,8 +1,8 @@
-namespace pgkit.rows_tests
+namespace pgkit.live.rows_tests
 
 priv fn setup(server: pgkit.scratch.Server) -> pgkit.Session needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pgkit.scratch.Failed, pg.Error } {
-    server.load("pkg/pgkit/sample.sql")?
-    pgkit.open(pgkit.fixture.target(server))?
+    server.load("pkg/live/sample.sql")?
+    pgkit.open(pgkit.live.fixture.target(server))?
 }
 
 priv const AWKWARD: Vec<str> = ["", "NULL", "null", "\\N", "\\D", "\\.", "{}", "a,b", "\"", "\\", "\t", "\n", "\r", "é☃😀", " ", "'"]
@@ -15,13 +15,13 @@ priv fn draw_text(mut t: std.Tape) -> str {
     out
 }
 
-priv fn draw_row(mut t: std.Tape, id: i64) -> pgkit.sample.EveryKind fails { std.NotFound } {
+priv fn draw_row(mut t: std.Tape, id: i64) -> pgkit.live.sample.EveryKind fails { std.NotFound } {
     let token: [u8; 16] = [0; 16]
     for i in 0u64..16 { token[i] = t.uint_span(0, 255).to_u8() }
     let doc = std.json.object()
     doc.push("k", .Str { value: draw_text(mut t) })
     doc.push("n", .Number { value: std.json.Number { text: "${t.int_span(-9_000_000_000_000_000_000, 9_000_000_000_000_000_000)}" } })
-    pgkit.sample.EveryKind {
+    pgkit.live.sample.EveryKind {
         id
         small: t.int_span(-32_768, 32_767).to_i16()
         whole: if t.bool() { .Some(t.int_span(-2_147_483_648, 2_147_483_647).to_i32()) } else { .None }
@@ -42,9 +42,9 @@ priv fn draw_row(mut t: std.Tape, id: i64) -> pgkit.sample.EveryKind fails { std
 
 priv fn word(told: pg.QueryResult, row: u64, column: u64) -> str { pgkit.text_at(told, row, column) ?? "null" }
 
-priv fn draw_rows(from: i64, count: i64) -> Vec<pgkit.sample.EveryKind> fails { std.NotFound } {
+priv fn draw_rows(from: i64, count: i64) -> Vec<pgkit.live.sample.EveryKind> fails { std.NotFound } {
     let tape = std.tape.fresh(19)
-    let out: Vec<pgkit.sample.EveryKind> = []
+    let out: Vec<pgkit.live.sample.EveryKind> = []
     for id in from..from + count { out.push(draw_row(mut tape, id)?) }
     out
 }
@@ -57,10 +57,10 @@ test "what PostgreSQL holds after COPY and INSERT is what the rows said" {
         defer s.close()
         let rows = draw_rows(1, 1_500)?
         assert s.insert_all(rows[..1_400])? == 1_400
-        for row in rows[1_400..] { assert s.insert<pgkit.sample.EveryKind, pgkit.sample.EveryKind>(row)? == row }
-        assert s.select<pgkit.sample.EveryKind>("ORDER BY id", [])? == rows
-        assert s.find(pgkit.sample.EveryKind.key(7))? == .Some(rows[6].clone())
-        assert s.find(pgkit.sample.EveryKind.key(0))? is .None
+        for row in rows[1_400..] { assert s.insert<pgkit.live.sample.EveryKind, pgkit.live.sample.EveryKind>(row)? == row }
+        assert s.select<pgkit.live.sample.EveryKind>("ORDER BY id", [])? == rows
+        assert s.find(pgkit.live.sample.EveryKind.key(7))? == .Some(rows[6].clone())
+        assert s.find(pgkit.live.sample.EveryKind.key(0))? is .None
         let told = s.query("SELECT to_json(body), to_json(tags), encode(raw, 'hex'), extract(epoch FROM seen_at)::numeric * 1000000, born - date '1970-01-01', doc->>'k', small + 0, to_json(note) FROM every_kind ORDER BY id", [])?
         for i in 0u64..rows.len() {
             let row = rows[i]
@@ -82,27 +82,27 @@ test "defaults, generated columns, awkward names and conflicts" {
         defer server.stop()
         let s = setup(server)?
         defer s.close()
-        let plain: pgkit.sample.ShopOrder = s.insert(pgkit.sample.NewShopOrder {})?
+        let plain: pgkit.live.sample.ShopOrder = s.insert(pgkit.live.sample.NewShopOrder {})?
         assert plain.r#match == 1 && plain.mood == "calm" && plain.remark == .Some("none")
         assert (Option.Some(plain.Unit_price)) == pgkit.core.Numeric.parse("1.5000")
         assert plain.doubled == pgkit.core.Numeric.parse("3.0000")
-        assert s.insert_all<pgkit.sample.NewShopOrder>([.{ mood: .Some("it's busy") }, .{ remark: .Some("\\D") }])? == 2
-        let rest = s.select<pgkit.sample.ShopOrder>("WHERE t.mood = $$1 OR t.remark = $$2 ORDER BY 1", [pgkit.param("it's busy"), pgkit.param("\\D")])?
+        assert s.insert_all<pgkit.live.sample.NewShopOrder>([.{ mood: .Some("it's busy") }, .{ remark: .Some("\\D") }])? == 2
+        let rest = s.select<pgkit.live.sample.ShopOrder>("WHERE t.mood = $$1 OR t.remark = $$2 ORDER BY 1", [pgkit.param("it's busy"), pgkit.param("\\D")])?
         assert rest.len() == 2 && rest[0].remark == .Some("none") && rest[1].mood == "calm"
 
         let day = pgkit.core.Date.from_civil(std.time.parse_date("2026-05-01")?)
-        let first = pgkit.sample.Tally { day, name: "a", amount: 1 }
+        let first = pgkit.live.sample.Tally { day, name: "a", amount: 1 }
         assert s.insert_new(first)?
         assert !s.insert_new(first)?
-        s.upsert_all<pgkit.sample.Tally>([.{ day, name: "a", amount: std.i64.MIN }, .{ day, name: "b", amount: 2 }])?
-        assert s.select<pgkit.sample.Tally>("ORDER BY name", [])?.map { t => t.amount } == [std.i64.MIN, 2]
+        s.upsert_all<pgkit.live.sample.Tally>([.{ day, name: "a", amount: std.i64.MIN }, .{ day, name: "b", amount: 2 }])?
+        assert s.select<pgkit.live.sample.Tally>("ORDER BY name", [])?.map { t => t.amount } == [std.i64.MIN, 2]
         let outside = pgkit.core.Date.from_civil(std.time.parse_date("2030-01-01")?)
-        assert (try s.upsert_all<pgkit.sample.Tally>([.{ day, name: "c", amount: 3 }, .{ day: outside, name: "c", amount: 3 }])).is_err()
+        assert (try s.upsert_all<pgkit.live.sample.Tally>([.{ day, name: "c", amount: 3 }, .{ day: outside, name: "c", amount: 3 }])).is_err()
         assert s.trouble() == "23514"
-        assert (try s.insert_all<pgkit.sample.Tally>([.{ day, name: "d", amount: 3 }, first])).is_err()
+        assert (try s.insert_all<pgkit.live.sample.Tally>([.{ day, name: "d", amount: 3 }, first])).is_err()
         assert s.trouble() == "23505"
         assert s.is_usable()
-        assert s.select<pgkit.sample.Tally>("", [])?.len() == 2
+        assert s.select<pgkit.live.sample.Tally>("", [])?.len() == 2
     }
 }
 
@@ -112,7 +112,7 @@ test "a changed database is told apart from its schema file, and a new partition
         defer server.stop()
         let s = setup(server)?
         defer s.close()
-        let expected = pgkit.sample.schema_lines()
+        let expected = pgkit.live.sample.schema_lines()
         assert s.check_schema(expected)? == []
         let _ = s.script("CREATE TABLE tally_2027 PARTITION OF tally FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')")?
         assert s.check_schema(expected)? == []
