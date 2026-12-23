@@ -179,14 +179,18 @@ pub fn derive_column_names(s: std.meta.Schema) -> std.meta.DerivePlan fails { st
     let b = std.meta.builder(s)
     let names: Vec<std.meta.Expr> = []
     for c in planned(s)? { names.push(quote { $(c.column) }) }
-    let names_body: std.meta.Expr = quote { [..$names] }
+    let body: std.meta.Expr = quote { [..$names] }
+    std.meta.emit(b, [body_of("column_names", body)])
+}
+
+pub fn derive_object_call(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
     let make = std.meta.declared_use(s, "pgkit.core.object_of")?
     let me = self_type(mut b, s)
     let alias = std.meta.param(mut b, 0)
     let body: std.meta.Expr = quote { $make::<$me>($alias) }
     let text = std.meta.push_ty(mut b, .Str)
     std.meta.items(b, [
-        .Impl { trait_def: s.trait_def, self_type: me, fns: [body_of("column_names", names_body)] },
         .Fn { name: "${std.meta.def_info(s, s.target).name}.object", params: [text_param("alias", text)], return_type: text, needs: [], overflow: .Default, body },
     ])
 }
@@ -238,12 +242,48 @@ priv fn text_param(name: str, text: std.meta.Ty) -> std.meta.ParamSig {
 priv fn json_fields(s: std.meta.Schema) -> Vec<(std.meta.Field, str)> fails { std.meta.Refused } {
     let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else { fail refused("", "a record is a struct that is not linear") }
     let attrs = std.meta.def_attrs(s, s.target)
-    if !std.meta.attr_str(attrs, "rename_all", "")?.is_empty() { fail refused("", "rename_all is not read here, so put rename on each field") }
+    let form = std.meta.attr_str(attrs, "rename_all", "")?
+    if form != "" && form != "camelCase" && form != "snake_case" { fail refused("", "rename_all is read here as camelCase or snake_case, not as $form") }
     if std.meta.attr_bool(attrs, "transparent")? { fail refused("", "a transparent type has no field names in JSON") }
     let out: Vec<(std.meta.Field, str)> = []
     for field in fields {
         if std.meta.attr_bool(field.attrs, "flatten")? { fail refused(field.name, "a flattened field has no name of its own in JSON") }
-        out.push((field.clone(), std.meta.attr_str(field.attrs, "rename", field.name)?))
+        out.push((field.clone(), std.meta.attr_str(field.attrs, "rename", cased(field.name, form))?))
     }
     out
+}
+
+priv fn cased(name: str, form: str) -> str {
+    let words = words_of(name)
+    if form.is_empty() || words.is_empty() { return name.clone() }
+    if form == "snake_case" { return std.text.join(words, "_") }
+    let out: str = ""
+    for word in words {
+        let first: str = word[..1].clone()
+        out.push(if out.is_empty() { first.clone() } else { std.text.ascii_upper_str(first) })
+        out.push(word[1..])
+    }
+    out
+}
+
+priv fn words_of(name: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(name)
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for at in 0u64..bytes.len() + 1 {
+        let ends = at == bytes.len() || bytes[at] == '_'
+        if !ends && !(at > start && starts_word(bytes, at)) { continue }
+        if at > start {
+            let word: str = name[start..at].clone()
+            words.push(std.text.ascii_lower_str(word))
+        }
+        start = if ends { at + 1 } else { at }
+    }
+    words
+}
+
+priv fn starts_word(bytes: [u8], at: u64) -> bool {
+    if !std.text.is_ascii_upper(bytes[at]) { return false }
+    if !std.text.is_ascii_upper(bytes[at - 1]) { return true }
+    at + 1 < bytes.len() && std.text.is_ascii_lower(bytes[at + 1])
 }

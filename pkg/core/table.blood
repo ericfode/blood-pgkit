@@ -76,6 +76,8 @@ pub fn TableDef.names(t: TableDef) -> str { listed(t.columns.map { c => quote(c.
 
 pub fn TableDef.written(t: TableDef) -> str { listed(t.columns.filter { c => !c.generated }.map { c => quote(c.name) }) }
 
+pub fn TableDef.outside_key(t: TableDef) -> Vec<str> { t.columns.filter { c => !c.generated && !t.key.contains(c.name) }.map { c => c.name.clone() } }
+
 pub fn select_sql(t: TableDef, tail: str) -> str {
     let names = listed(t.columns.map { c => "t.${quote(c.name)}" })
     "SELECT $names FROM ${t.quoted()} AS t $tail"
@@ -105,10 +107,7 @@ pub fn insert_sql(t: TableDef, cells: [Cell]) -> str {
 pub fn keep_old_sql() -> str { "ON CONFLICT DO NOTHING" }
 
 pub fn replace_sql(t: TableDef) -> str {
-    let sets: Vec<str> = []
-    for c in t.columns {
-        if !c.generated && !t.key.contains(c.name) { sets.push("${quote(c.name)} = excluded.${quote(c.name)}") }
-    }
+    let sets = t.outside_key().map { name => "${quote(name)} = excluded.${quote(name)}" }
     let target = listed(t.key.map { name => quote(name) })
     if sets.is_empty() { "ON CONFLICT ($target) DO NOTHING" } else { "ON CONFLICT ($target) DO UPDATE SET ${listed(sets)}" }
 }
