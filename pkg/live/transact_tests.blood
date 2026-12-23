@@ -1,18 +1,18 @@
-namespace pgkit.transact_tests
+namespace pgkit.live.transact_tests
 
 priv fn rows(mut s: pgkit.Session) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    pgkit.fixture.one(s.query("SELECT count(*) FROM t", [])?)
+    pgkit.live.fixture.one(s.query("SELECT count(*) FROM t", [])?)
 }
 
 test "limits are in force as soon as a session opens" {
     provide { std.sys.Host } {
         let server = pgkit.scratch.start(.{})?
         defer server.stop()
-        let s = pgkit.open(pgkit.fixture.target(server))?
+        let s = pgkit.open(pgkit.live.fixture.target(server))?
         defer s.close()
         let shown: Vec<str> = []
         for r in s.script("SHOW statement_timeout; SHOW lock_timeout; SHOW idle_in_transaction_session_timeout")? {
-            shown.push(pgkit.fixture.one(r))
+            shown.push(pgkit.live.fixture.one(r))
         }
         assert shown == ["1min", "10s", "30s"]
     }
@@ -22,7 +22,7 @@ test "a transaction commits its work or leaves none of it" {
     provide { std.sys.Host } {
         let server = pgkit.scratch.start(.{})?
         defer server.stop()
-        let s = pgkit.open(pgkit.fixture.target(server))?
+        let s = pgkit.open(pgkit.live.fixture.target(server))?
         defer s.close()
         let _ = s.script("CREATE TABLE t(a int UNIQUE DEFERRABLE INITIALLY DEFERRED)")?
         let kept = pgkit.transact(mut s, .{}) { mut tx => tx.exec("INSERT INTO t VALUES ($$1)", [pg.Param.text("1")])? }?
@@ -42,22 +42,22 @@ test "a transaction commits its work or leaves none of it" {
 }
 
 test "a lost line at COMMIT is in doubt, and a new session settles which way it went" {
-    let state = std.sync.Shared.new_mutex<pgkit.fixture.Cut>(.Never)
+    let state = std.sync.Shared.new_mutex<pgkit.live.fixture.Cut>(.Never)
     defer std.sync.Shared.release_mutex(move state)
-    provide { std.sys.Host, pgkit.fixture.CutLine(state) } {
+    provide { std.sys.Host, pgkit.live.fixture.CutLine(state) } {
         let server = pgkit.scratch.start(.{})?
         defer server.stop()
-        let clean = pgkit.open(pgkit.fixture.target(server))?
+        let clean = pgkit.open(pgkit.live.fixture.target(server))?
         defer clean.close()
         let _ = clean.script("CREATE TABLE t(a int)")?
         let settled: u64 = 0
         for (cut, at_once, at_last) in [
-            (pgkit.fixture.Cut.AfterCommit, pgkit.core.Settled.Committed, pgkit.core.Settled.Committed),
-            (pgkit.fixture.Cut.BeforeCommit, pgkit.core.Settled.StillRunning, pgkit.core.Settled.NotCommitted),
+            (pgkit.live.fixture.Cut.AfterCommit, pgkit.core.Settled.Committed, pgkit.core.Settled.Committed),
+            (pgkit.live.fixture.Cut.BeforeCommit, pgkit.core.Settled.StillRunning, pgkit.core.Settled.NotCommitted),
         ] {
             state.with_mutex { mut c => c = cut }
             let doubt = {
-                let s = pgkit.open(pgkit.fixture.target(server))?
+                let s = pgkit.open(pgkit.live.fixture.target(server))?
                 defer s.close()
                 let out = pgkit.transact(mut s, .{}) { mut tx => tx.exec("INSERT INTO t VALUES (1)", [])? }?
                 assert !s.is_usable()
@@ -81,20 +81,20 @@ test "after a server crash a reused transaction number is never taken for ours" 
         defer server.stop()
         let _ = server.sql("CREATE TABLE t(a int)")?
         let doubt = {
-            let s = pgkit.open(pgkit.fixture.target(server))?
+            let s = pgkit.open(pgkit.live.fixture.target(server))?
             defer s.close()
             let _ = s.script("BEGIN")?
             let answer = s.query("SELECT pg_current_xact_id()::text", [])?
-            let xid = pgkit.fixture.one(answer)
+            let xid = pgkit.live.fixture.one(answer)
             let _ = s.exec("INSERT INTO t VALUES (1)", [])?
             let crash = try s.script("COPY (SELECT 1) TO PROGRAM 'kill -9 $$PPID; sleep 1'")
             assert crash.is_err()
             pgkit.Doubt { xid, history: s.history() }
         }
         server.wait_ready(20_000)?
-        let s = pgkit.open(pgkit.fixture.target(server))?
+        let s = pgkit.open(pgkit.live.fixture.target(server))?
         defer s.close()
-        let next = pgkit.transact(mut s, .{}) { mut tx => pgkit.fixture.one(tx.query("SELECT pg_current_xact_id()::text", [])?) }?
+        let next = pgkit.transact(mut s, .{}) { mut tx => pgkit.live.fixture.one(tx.query("SELECT pg_current_xact_id()::text", [])?) }?
         assert next is .Committed(_)
         if next is .Committed(xid) { assert xid == doubt.xid }
         assert s.history() != doubt.history
@@ -107,17 +107,17 @@ test "peer sign-in needs no password and refuses another role" {
     provide { std.sys.Host } {
         let server = pgkit.scratch.start(.{})?
         defer server.stop()
-        let me = pgkit.fixture.whoami()?
+        let me = pgkit.live.fixture.whoami()?
         let _ = server.sql("CREATE ROLE \"$me\" LOGIN")?
         let _ = server.run(["sh", "-c", "echo 'local all all peer' > /var/lib/postgresql/19/docker/pg_hba.conf"])?
         let _ = server.sql("SELECT pg_reload_conf()") ?? ""
         std.sys.Clock.sleep(std.time.millis(500))
-        let wanted = pgkit.fixture.target(server)
+        let wanted = pgkit.live.fixture.target(server)
         wanted.user = me.clone()
         let s = pgkit.open(wanted)?
         defer s.close()
-        assert pgkit.fixture.one(s.query("SELECT session_user::text", [])?) == me
-        let other = try pgkit.open(pgkit.fixture.target(server))
+        assert pgkit.live.fixture.one(s.query("SELECT session_user::text", [])?) == me
+        let other = try pgkit.open(pgkit.live.fixture.target(server))
         match move other {
             .Ok(open) => {
                 open.close()

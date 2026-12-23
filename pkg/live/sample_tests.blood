@@ -1,4 +1,4 @@
-namespace pgkit.sample
+namespace pgkit.live.sample
 
 pub fn schema_lines() -> std.Vec<str> {
     [

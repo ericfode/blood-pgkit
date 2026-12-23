@@ -1,0 +1,14 @@
+Package {
+    name: "pgkit.live"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random]
+    test_deps: [
+        Dep { name: "pool", source: .Blood, caps: [] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "pgkit", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pgkit.core", caps: [] }
+        Dep { name: "pgkit.scratch", caps: [.Clock, .Env, .Fs, .Net, .Process] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}
