@@ -6,7 +6,6 @@ pub fn Session.check_schema(mut s: Session, expected: Vec<str>) -> Vec<pgkit.cor
         tx.query(pgkit.core.CATALOG, [])?
     }?
     let result = match move read { .Committed(result) => result, .InDoubt { value, .. } => value }
-    let running: Vec<str> = []
-    for row in 0u64..result.rows.len() { running.push(text_at(result, row, 0) ?? "") }
+    let running = [text_at(result, row, 0) ?? "" for row in 0u64..result.rows.len()]
     pgkit.core.differences(expected, running)
 }

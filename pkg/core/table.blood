@@ -84,8 +84,7 @@ pub fn select_sql(t: TableDef, tail: str) -> str {
 }
 
 pub fn by_key(t: TableDef) -> str {
-    let terms: Vec<str> = []
-    for name in t.key { terms.push("t.${quote(name)} = $$${terms.len() + 1}") }
+    let terms = ["t.${quote(t.key[i])} = $$${i + 1}" for i in 0..t.key.len()]
     "WHERE ${std.text.join(terms, " AND ")}"
 }
 
