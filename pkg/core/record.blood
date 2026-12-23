@@ -3,10 +3,13 @@ namespace pgkit.core
 @deriver(derive_json_names, attr_owner: std.Json, uses: [Vec])
 pub trait JsonNames { fn json_names() -> Vec<str> }
 
-@deriver(derive_column_names, attr_owner: Row, outputs: ["default", "fn {T}.object"], uses: [Vec, object_of])
+@deriver(derive_column_names, attr_owner: Row, uses: [Vec])
 pub trait ColumnNames { fn column_names() -> Vec<str> }
 
-@deriver(expand_derives: [JsonNames, ColumnNames])
+@deriver(derive_object_call, outputs: ["fn {T}.object"], uses: [object_of])
+pub trait ObjectCall {}
+
+@deriver(expand_derives: [JsonNames, ColumnNames, ObjectCall])
 pub trait Object {}
 
 @deriver(derive_recordset, attr_owner: std.Json, outputs: ["fn {T}.recordset"], uses: [SqlType, recordset_of])

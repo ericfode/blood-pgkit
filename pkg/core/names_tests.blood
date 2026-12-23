@@ -1,0 +1,79 @@
+namespace pgkit.core.names
+
+@derive(std.Json, pgkit.core.JsonNames)
+@std.Json(rename_all: "camelCase")
+pub struct Camel {
+    pub user_id: i64
+    pub at: i64
+    pub tier0_decisions: i64
+    pub item_2nd: i64
+    pub a_1_b: i64
+    pub x1y2: i64
+    pub bucketStartMs: i64
+    pub HTTPServer_MaxIdle: i64
+    pub ownerID: i64
+    pub ID: i64
+    pub Unit_price: i64
+    pub _lead: i64
+    pub tail_: i64
+    pub two__gaps: i64
+    pub ABc: i64
+    pub B1C: i64
+    pub v2Beta: i64
+    pub r#match: i64
+    @std.Json(rename: "Kept_As_is")
+    pub renamed_field: i64
+}
+
+@derive(std.Json, pgkit.core.JsonNames)
+@std.Json(rename_all: "snake_case")
+pub struct Snake {
+    pub user_id: i64
+    pub at: i64
+    pub tier0_decisions: i64
+    pub item_2nd: i64
+    pub a_1_b: i64
+    pub x1y2: i64
+    pub bucketStartMs: i64
+    pub HTTPServer_MaxIdle: i64
+    pub ownerID: i64
+    pub ID: i64
+    pub Unit_price: i64
+    pub _lead: i64
+    pub tail_: i64
+    pub two__gaps: i64
+    pub ABc: i64
+    pub B1C: i64
+    pub v2Beta: i64
+    pub r#match: i64
+    @std.Json(rename: "Kept_As_is")
+    pub renamed_field: i64
+}
+
+@derive(std.Json, pgkit.core.JsonNames, pgkit.core.ColumnNames)
+pub struct Subject<T> {
+    pub subject: str
+    @pgkit.core.Row(column: "reading")
+    pub value: T
+}
+
+@derive(std.Json, pgkit.core.Object)
+pub struct Held { pub at: i64 }
+
+priv fn keys<T: std.Json>(value: T) -> Vec<str> fails { std.json.Bad } {
+    let .Object { keys, .. } = std.json.Value.parse(std.json.encode(value))? else { return [] }
+    let out: Vec<str> = []
+    for i in 0u64..keys.len() { out.push(keys[i].clone()) }
+    out
+}
+
+test "names follow the case that JSON writes them in" {
+    assert pgkit.core.JsonNames.json_names<Camel>() == keys(Camel { user_id: 0, at: 0, tier0_decisions: 0, item_2nd: 0, a_1_b: 0, x1y2: 0, bucketStartMs: 0, HTTPServer_MaxIdle: 0, ownerID: 0, ID: 0, Unit_price: 0, _lead: 0, tail_: 0, two__gaps: 0, ABc: 0, B1C: 0, v2Beta: 0, r#match: 0, renamed_field: 0 })?
+    assert pgkit.core.JsonNames.json_names<Snake>() == keys(Snake { user_id: 0, at: 0, tier0_decisions: 0, item_2nd: 0, a_1_b: 0, x1y2: 0, bucketStartMs: 0, HTTPServer_MaxIdle: 0, ownerID: 0, ID: 0, Unit_price: 0, _lead: 0, tail_: 0, two__gaps: 0, ABc: 0, B1C: 0, v2Beta: 0, r#match: 0, renamed_field: 0 })?
+    assert pgkit.core.JsonNames.json_names<Camel>()[0] == "userId"
+    assert pgkit.core.JsonNames.json_names<Snake>().contains("Kept_As_is")
+}
+
+test "a generic record of a record gives its JSON list" {
+    assert pgkit.core.object_of<Subject<Held>>("s") == "json_build_object('subject', \"s\".\"subject\", 'value', \"s\".\"reading\")"
+}

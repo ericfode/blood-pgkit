@@ -33,7 +33,7 @@ refused 'Keyed needs a field' '@derive(Row, Keyed) @pgkit.core.Row(table: "a") p
 refused 'New needs a field' '@derive(Row, New) @pgkit.core.Row(table: "a") pub struct A { pub a: i64 }'
 refused 'a table row is a struct' '@derive(Row) @pgkit.core.Row(table: "a") pub enum A { B }'
 refused 'no impl' '@derive(Row) @pgkit.core.Row(table: "a") pub struct A { pub a: u8 }'
-refused 'rename_all is not read here' '@derive(std.Json, Recordset) @std.Json(rename_all: "camelCase") pub struct A { pub a: i64 }'
+refused 'rename_all is read here as camelCase or snake_case' '@derive(std.Json, Recordset) @std.Json(rename_all: "PascalCase") pub struct A { pub a: i64 }'
 refused 'a flattened field has no name' '@derive(std.Json) pub struct B { pub b: i64 } @derive(std.Json, Object) pub struct A { @std.Json(flatten: true) pub a: B }'
 refused 'no impl' '@derive(std.Json) pub struct B { pub b: i64 } @derive(std.Json, Recordset) pub struct A { pub a: B }'
 refused 'at most 50 fields' "@derive(std.Json, Object) pub struct A { $(for i in $(seq 51); do printf 'pub f%s: i64, ' "$i"; done) }"

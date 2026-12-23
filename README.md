@@ -108,7 +108,7 @@ let keep = "${pgkit.core.insert_into<Note>("n")} SELECT d.\"noteId\", d.body, 0 
     ${pgkit.core.or_replace<Note>()}"
 ```
 
-- `Draft.object("n")` is `json_build_object('noteId', "n"."id", 'body', "n"."body")`. An empty alias gives bare column names.
+- `Draft.object("n")` is `json_build_object('noteId', "n"."id", 'body', "n"."body")`. An empty alias gives bare column names. JSON names follow `rename`, and `rename_all` when it is `camelCase` or `snake_case`.
 - `Draft.recordset("$$1::jsonb", "d")` is `jsonb_to_recordset($$1::jsonb) AS "d" ("noteId" bigint, "body" text)`. Lists, maps and records arrive as `jsonb`. Put `@derive(pgkit.core.SqlType)` on your own types inside such a record.
 - `insert_into<Note>`, `written_from<Note>` and `or_replace<Note>` give the insert with its columns, the same columns of an alias, and `ON CONFLICT (key) DO UPDATE SET` for every other column.
 
