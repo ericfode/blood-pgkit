@@ -1,0 +1,103 @@
+namespace pgkit.live.record_tests
+
+@derive(Eq, Show, std.Json, pgkit.core.SqlType)
+pub enum Mood { Calm, Busy }
+
+@derive(Eq, Show, std.Json, pgkit.core.SqlType)
+pub enum Shape { Dot, Box { side: i64 } }
+
+@derive(Eq, Show, std.Json, pgkit.core.SqlType)
+pub struct Place { pub shelf: str, pub at: u8 }
+
+@derive(Eq, Show, std.Json, pgkit.core.Object, pgkit.core.Recordset)
+pub struct Every {
+    pub text: str
+    @std.Json(rename: "it's \"on\"")
+    @pgkit.core.Row(column: "it's \"on\"")
+    pub on: bool
+    pub i_8: i8
+    pub i_16: i16
+    pub i_32: i32
+    pub i_64: i64
+    pub u_8: u8
+    pub u_16: u16
+    pub u_32: u32
+    pub u_64: u64
+    pub ratio: f64
+    pub maybe: Option<i64>
+    pub words: Vec<str>
+    pub places: Vec<Place>
+    pub sums: Map<str, i64>
+    pub mood: Mood
+    pub shape: Shape
+    pub place: Place
+}
+
+@derive(Eq, Show, std.Json, pgkit.core.Object, pgkit.core.Recordset)
+pub struct Counted {
+    @std.Json(rename: "onDay")
+    @pgkit.core.Row(column: "day")
+    pub on_day: str
+    pub name: str
+    pub amount: i64
+}
+
+priv fn every(low: bool) -> Every {
+    let sums: Map<str, i64> = Map.new()
+    if !low { sums.insert("k", std.i64.MAX) }
+    Every {
+        text: if low { "" } else { "it's \"so\" \\ \n é😀" }
+        on: low
+        i_8: if low { -128 } else { 127 }
+        i_16: if low { std.i16.MIN } else { std.i16.MAX }
+        i_32: if low { std.i32.MIN } else { std.i32.MAX }
+        i_64: if low { std.i64.MIN } else { std.i64.MAX }
+        u_8: if low { 0 } else { 255 }
+        u_16: if low { 0 } else { 65_535 }
+        u_32: if low { 0 } else { 4_294_967_295 }
+        u_64: if low { 0 } else { 18_446_744_073_709_551_615 }
+        ratio: if low { -0.1 } else { 1.0e300 }
+        maybe: if low { .None } else { .Some(5) }
+        words: if low { [] } else { ["a", "it's"] }
+        places: if low { [] } else { [Place { shelf: "s", at: 1 }] }
+        sums
+        mood: if low { .Calm } else { .Busy }
+        shape: if low { .Dot } else { .Box { side: 3 } }
+        place: Place { shelf: "p", at: 9 }
+    }
+}
+
+test "records sent as one JSON value come back the same" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let s = pgkit.open(pgkit.live.fixture.target(server))?
+        defer s.close()
+        let sent: Vec<Every> = [every(true), every(false)]
+        let told = s.query("SELECT ${Every.object("e")}::text FROM ${Every.recordset("$$1::jsonb", "e")}", [pg.Param.text(std.json.encode(sent))])?
+        assert told.rows.len() == 2
+        for i in 0u64..2 { assert std.json.decode<Every>(pgkit.text_at(told, i, 0) ?? "")? == sent[i] }
+    }
+}
+
+test "a table's own type writes the insert that replaces" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        server.load("pkg/live/sample.sql")?
+        let s = pgkit.open(pgkit.live.fixture.target(server))?
+        defer s.close()
+        let keep = "${pgkit.core.insert_into<pgkit.live.sample.Tally>("t")} SELECT g.\"onDay\"::date, g.name, g.amount FROM ${Counted.recordset("$$1::jsonb", "g")}
+            ${pgkit.core.or_replace<pgkit.live.sample.Tally>()} WHERE t.amount < excluded.amount"
+        let rounds: Vec<(i64, i64)> = [(5, 5), (9, 9), (2, 9)]
+        for (given, held) in rounds {
+            let counted: Vec<Counted> = [Counted { on_day: "2026-05-01", name: "a", amount: given }]
+            let _ = s.query(keep, [pg.Param.text(std.json.encode(counted))])?
+            let told = s.query("SELECT ${Counted.object("t")}::text FROM tally t", [])?
+            assert told.rows.len() == 1
+            assert std.json.decode<Counted>(pgkit.text_at(told, 0, 0) ?? "")? == Counted { on_day: "2026-05-01", name: "a", amount: held }
+        }
+        let copied = s.query("${pgkit.core.insert_into<pgkit.live.sample.ShopOrder>("")} SELECT ${pgkit.core.written_from<pgkit.live.sample.ShopOrder>("o")} FROM shop.\"Order\" o RETURNING 1", [])?
+        assert copied.rows.len() == 0
+    }
+}

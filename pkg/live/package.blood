@@ -1,6 +1,6 @@
 Package {
     name: "pgkit.live"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random]
     test_deps: [

@@ -48,8 +48,10 @@ AS $function$ BEGIN RAISE EXCEPTION '"#no deletes"#'; END $function$"##,
     ]
 }
 
-@derive(Eq)
+@derive(Eq, pgkit.core.Row, pgkit.core.Keyed)
+@pgkit.core.Row(table: "every_kind")
 pub struct EveryKind {
+    @pgkit.core.Row(key: 1)
     pub id: i64
     pub small: i16
     pub whole: std.Option<i32>
@@ -67,197 +69,29 @@ pub struct EveryKind {
     pub counts: std.Option<std.Vec<i64>>
 }
 
-impl pgkit.core.Row for EveryKind {
-    fn table() -> pgkit.core.TableDef {
-        pgkit.core.TableDef {
-            schema: "public"
-            name: "every_kind"
-            columns: [
-                pgkit.core.ColumnDef { name: "id" },
-                pgkit.core.ColumnDef { name: "small" },
-                pgkit.core.ColumnDef { name: "whole" },
-                pgkit.core.ColumnDef { name: "ratio" },
-                pgkit.core.ColumnDef { name: "exact" },
-                pgkit.core.ColumnDef { name: "flag" },
-                pgkit.core.ColumnDef { name: "body" },
-                pgkit.core.ColumnDef { name: "note" },
-                pgkit.core.ColumnDef { name: "token" },
-                pgkit.core.ColumnDef { name: "raw" },
-                pgkit.core.ColumnDef { name: "seen_at" },
-                pgkit.core.ColumnDef { name: "born" },
-                pgkit.core.ColumnDef { name: "doc" },
-                pgkit.core.ColumnDef { name: "tags" },
-                pgkit.core.ColumnDef { name: "counts" },
-            ]
-            key: ["id"]
-        }
-    }
-    fn read(cells: [std.Option<str>]) -> Self fails { pgkit.core.BadCell } {
-        EveryKind {
-            id: pgkit.core.required<i64>(cells, 0, "id")?
-            small: pgkit.core.required<i16>(cells, 1, "small")?
-            whole: pgkit.core.optional<i32>(cells, 2, "whole")?
-            ratio: pgkit.core.required<f64>(cells, 3, "ratio")?
-            exact: pgkit.core.required<pgkit.core.Numeric>(cells, 4, "exact")?
-            flag: pgkit.core.required<bool>(cells, 5, "flag")?
-            body: pgkit.core.required<str>(cells, 6, "body")?
-            note: pgkit.core.optional<str>(cells, 7, "note")?
-            token: pgkit.core.required<pgkit.core.Uuid>(cells, 8, "token")?
-            raw: pgkit.core.required<pgkit.core.Bytes>(cells, 9, "raw")?
-            seen_at: pgkit.core.required<std.time.Timestamp>(cells, 10, "seen_at")?
-            born: pgkit.core.required<pgkit.core.Date>(cells, 11, "born")?
-            doc: pgkit.core.required<std.json.Value>(cells, 12, "doc")?
-            tags: pgkit.core.required<std.Vec<str>>(cells, 13, "tags")?
-            counts: pgkit.core.optional<std.Vec<i64>>(cells, 14, "counts")?
-        }
-    }
-}
-
-impl pgkit.core.Insert for EveryKind {
-    fn into_table() -> pgkit.core.TableDef { pgkit.core.Row.table<EveryKind>() }
-    fn cells(x: Self) -> std.Vec<pgkit.core.Cell> {
-        [
-            pgkit.core.given(x.id),
-            pgkit.core.given(x.small),
-            pgkit.core.nullable(x.whole),
-            pgkit.core.given(x.ratio),
-            pgkit.core.given(x.exact),
-            pgkit.core.given(x.flag),
-            pgkit.core.given(x.body),
-            pgkit.core.nullable(x.note),
-            pgkit.core.given(x.token),
-            pgkit.core.given(x.raw),
-            pgkit.core.given(x.seen_at),
-            pgkit.core.given(x.born),
-            pgkit.core.given(x.doc),
-            pgkit.core.given(x.tags),
-            pgkit.core.nullable(x.counts),
-        ]
-    }
-}
-
-pub fn EveryKind.key(id: i64) -> pgkit.core.Key<EveryKind> {
-    pgkit.core.Key { cells: [pgkit.core.Column.to_cell(id)] }
-}
-
-@derive(Eq, Show)
+@derive(Eq, Show, pgkit.core.Row, pgkit.core.Keyed)
+@pgkit.core.Row(table: "tally")
 pub struct Tally {
+    @pgkit.core.Row(key: 1)
     pub day: pgkit.core.Date
+    @pgkit.core.Row(key: 2)
     pub name: str
     pub amount: i64
 }
 
-impl pgkit.core.Row for Tally {
-    fn table() -> pgkit.core.TableDef {
-        pgkit.core.TableDef {
-            schema: "public"
-            name: "tally"
-            columns: [
-                pgkit.core.ColumnDef { name: "day" },
-                pgkit.core.ColumnDef { name: "name" },
-                pgkit.core.ColumnDef { name: "amount" },
-            ]
-            key: ["day", "name"]
-        }
-    }
-    fn read(cells: [std.Option<str>]) -> Self fails { pgkit.core.BadCell } {
-        Tally {
-            day: pgkit.core.required<pgkit.core.Date>(cells, 0, "day")?
-            name: pgkit.core.required<str>(cells, 1, "name")?
-            amount: pgkit.core.required<i64>(cells, 2, "amount")?
-        }
-    }
-}
-
-impl pgkit.core.Insert for Tally {
-    fn into_table() -> pgkit.core.TableDef { pgkit.core.Row.table<Tally>() }
-    fn cells(x: Self) -> std.Vec<pgkit.core.Cell> {
-        [
-            pgkit.core.given(x.day),
-            pgkit.core.given(x.name),
-            pgkit.core.given(x.amount),
-        ]
-    }
-}
-
-pub fn Tally.key(day: pgkit.core.Date, name: str) -> pgkit.core.Key<Tally> {
-    pgkit.core.Key { cells: [pgkit.core.Column.to_cell(day), pgkit.core.Column.to_cell(name)] }
-}
-
-@derive(Eq, Show)
+@derive(Eq, Show, pgkit.core.Row, pgkit.core.Keyed, pgkit.core.New)
+@pgkit.core.Row(schema: "shop", table: "Order")
 pub struct ShopOrder {
+    @pgkit.core.Row(key: 1, generated: true)
     pub r#match: i32
+    @pgkit.core.Row(column: "Unit price", default: true)
     pub Unit_price: pgkit.core.Numeric
+    @pgkit.core.Row(default: true)
     pub mood: str
+    @pgkit.core.Row(default: true)
     pub made_at: std.time.Timestamp
+    @pgkit.core.Row(default: true)
     pub remark: std.Option<str>
+    @pgkit.core.Row(generated: true)
     pub doubled: std.Option<pgkit.core.Numeric>
-}
-
-impl pgkit.core.Row for ShopOrder {
-    fn table() -> pgkit.core.TableDef {
-        pgkit.core.TableDef {
-            schema: "shop"
-            name: "Order"
-            columns: [
-                pgkit.core.ColumnDef { name: "match", generated: true },
-                pgkit.core.ColumnDef { name: "Unit price" },
-                pgkit.core.ColumnDef { name: "mood" },
-                pgkit.core.ColumnDef { name: "made_at" },
-                pgkit.core.ColumnDef { name: "remark" },
-                pgkit.core.ColumnDef { name: "doubled", generated: true },
-            ]
-            key: ["match"]
-        }
-    }
-    fn read(cells: [std.Option<str>]) -> Self fails { pgkit.core.BadCell } {
-        ShopOrder {
-            r#match: pgkit.core.required<i32>(cells, 0, "match")?
-            Unit_price: pgkit.core.required<pgkit.core.Numeric>(cells, 1, "Unit price")?
-            mood: pgkit.core.required<str>(cells, 2, "mood")?
-            made_at: pgkit.core.required<std.time.Timestamp>(cells, 3, "made_at")?
-            remark: pgkit.core.optional<str>(cells, 4, "remark")?
-            doubled: pgkit.core.optional<pgkit.core.Numeric>(cells, 5, "doubled")?
-        }
-    }
-}
-
-impl pgkit.core.Insert for ShopOrder {
-    fn into_table() -> pgkit.core.TableDef { pgkit.core.Row.table<ShopOrder>() }
-    fn cells(x: Self) -> std.Vec<pgkit.core.Cell> {
-        [
-            .Default,
-            pgkit.core.given(x.Unit_price),
-            pgkit.core.given(x.mood),
-            pgkit.core.given(x.made_at),
-            pgkit.core.nullable(x.remark),
-            .Default,
-        ]
-    }
-}
-
-pub fn ShopOrder.key(r#match: i32) -> pgkit.core.Key<ShopOrder> {
-    pgkit.core.Key { cells: [pgkit.core.Column.to_cell(r#match)] }
-}
-
-@derive(Eq, Show)
-pub struct NewShopOrder {
-    pub Unit_price: std.Option<pgkit.core.Numeric> = .None
-    pub mood: std.Option<str> = .None
-    pub made_at: std.Option<std.time.Timestamp> = .None
-    pub remark: std.Option<str> = .None
-}
-
-impl pgkit.core.Insert for NewShopOrder {
-    fn into_table() -> pgkit.core.TableDef { pgkit.core.Row.table<ShopOrder>() }
-    fn cells(x: Self) -> std.Vec<pgkit.core.Cell> {
-        [
-            .Default,
-            pgkit.core.defaulted(x.Unit_price),
-            pgkit.core.defaulted(x.mood),
-            pgkit.core.defaulted(x.made_at),
-            pgkit.core.defaulted(x.remark),
-            .Default,
-        ]
-    }
 }

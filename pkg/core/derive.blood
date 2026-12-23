@@ -1,0 +1,249 @@
+namespace pgkit.core
+
+priv struct Planned {
+    priv field: std.meta.Field
+    priv column: str
+    priv value: std.meta.Ty
+    priv nullable: bool
+    priv key: i64
+    priv defaulted: bool
+    priv generated: bool
+}
+
+pub fn derive_row(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let (schema, table) = header(s)?
+    let columns = planned(s)?
+    let key = key_order(columns)?.map { c => c.column.clone() }
+    let b = std.meta.builder(s)
+    let column_def = std.meta.declared_use(s, "pgkit.core.ColumnDef")?
+    let table_def = std.meta.declared_use(s, "pgkit.core.TableDef")?
+    let defs: Vec<std.meta.Expr> = []
+    let names: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let cells: Vec<std.meta.Expr> = []
+    let given_cells = std.meta.param(mut b, 0)
+    let row = std.meta.param(mut b, 0)
+    for name in key { names.push(quote { $name }) }
+    for at in 0u64..columns.len() {
+        let c = columns[at]
+        defs.push(quote { $column_def { name: $(c.column), generated: $(c.generated) } })
+        let read = std.meta.declared_use(s, if c.nullable { "pgkit.core.optional" } else { "pgkit.core.required" })?
+        let index = std.meta.u64_lit(mut b, at)
+        let call: std.meta.Expr = quote { $read::<$(c.value)>($given_cells, $index, $(c.column)) }
+        inits.push(std.meta.FieldInit { name: c.field.name.clone(), value: quote { $call? } })
+        cells.push(cell(mut b, s, c, row, false)?)
+    }
+    let table_body: std.meta.Expr = quote { $table_def { schema: $schema, name: $table, columns: [..$defs], key: [..$names] } }
+    let read_body = std.meta.quote_record(mut b, s.target, inits)
+    let into = table_call(mut b, s, s.trait_def)
+    let cells_body: std.meta.Expr = quote { [..$cells] }
+    let me = self_type(mut b, s)
+    let insert = std.meta.declared_use(s, "pgkit.core.Insert")?
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Impl { trait_def: s.trait_def, self_type: me, fns: [body_of("table", table_body), body_of("read", read_body)] },
+        std.meta.Item.Impl { trait_def: insert, self_type: me, fns: [body_of("into_table", into), body_of("cells", cells_body)] },
+    ]
+    std.meta.items(b, items)
+}
+
+pub fn derive_keyed(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let key = key_order(planned(s)?)?
+    if key.is_empty() { fail refused("", "Keyed needs a field with @pgkit.core.Row(key: 1)") }
+    let b = std.meta.builder(s)
+    let column = std.meta.declared_use(s, "pgkit.core.Column")?
+    let key_def = std.meta.declared_use(s, "pgkit.core.Key")?
+    let make = std.meta.declared_use(s, "pgkit.core.key_of")?
+    let params: Vec<std.meta.ParamSig> = []
+    let cells: Vec<std.meta.Expr> = []
+    for c in key {
+        let value = std.meta.param(mut b, params.len().to_u32())
+        cells.push(quote { $column.to_cell($value) })
+        params.push(std.meta.ParamSig { name: c.field.name.clone(), ty: c.field.ty, convention: .Read, attrs: [], refined: .None })
+    }
+    let me = self_type(mut b, s)
+    let returned = std.meta.push_ty(mut b, .Named { def: key_def, args: [me] })
+    let body: std.meta.Expr = quote { $make::<$me>([..$cells]) }
+    let name = std.meta.def_info(s, s.target).name
+    std.meta.items(b, [.Fn { name: "$name.key", params, return_type: returned, needs: [], overflow: .Default, body }])
+}
+
+pub fn derive_new(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let columns = planned(s)?
+    if !columns.any({ c => c.defaulted || c.generated }) { fail refused("", "New needs a field with @pgkit.core.Row(default: true) or (generated: true)") }
+    let b = std.meta.builder(s)
+    let option = std.meta.declared_use(s, "std.Option")?
+    let insert = std.meta.declared_use(s, "pgkit.core.Insert")?
+    let row = std.meta.param(mut b, 0)
+    let fields: Vec<std.meta.StructField> = []
+    let cells: Vec<std.meta.Expr> = []
+    for c in columns {
+        cells.push(cell(mut b, s, c, row, true)?)
+        if c.generated { continue }
+        let optional = std.meta.push_ty(mut b, .Named { def: option, args: [c.value] })
+        let none = std.meta.push_expr(mut b, .EnumInit { ty: option, type_args: [c.value], variant: "None", fields: [] })
+        fields.push(std.meta.StructField {
+            name: c.field.name.clone()
+            ty: if c.defaulted { optional } else { c.field.ty }
+            default: if c.defaulted { .Some(none) } else { .None }
+        })
+    }
+    let into = table_call(mut b, s, std.meta.declared_use(s, "pgkit.core.Row")?)
+    let cells_body: std.meta.Expr = quote { [..$cells] }
+    let me = std.meta.push_ty(mut b, .Emitted { item: 0 })
+    let name = std.meta.def_info(s, s.target).name
+    std.meta.items(b, [
+        .Struct { name: "New$name", fields },
+        .Impl { trait_def: insert, self_type: me, fns: [body_of("into_table", into), body_of("cells", cells_body)] },
+    ])
+}
+
+priv fn cell(mut b: std.meta.Builder, s: std.meta.Schema, c: Planned, row: std.meta.Expr, is_new: bool) -> std.meta.Expr fails { std.meta.Refused } {
+    if c.generated { return std.meta.enum_unit(mut b, std.meta.declared_use(s, "pgkit.core.Cell")?, "Default") }
+    let path: str = if is_new && c.defaulted { "pgkit.core.defaulted" } else if c.nullable { "pgkit.core.nullable" } else { "pgkit.core.given" }
+    let make = std.meta.declared_use(s, path)?
+    quote { $make::<$(c.value)>($row.$(c.field.name)) }
+}
+
+priv fn table_call(mut b: std.meta.Builder, s: std.meta.Schema, row: std.meta.Def) -> std.meta.Expr {
+    let target = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    quote { $row.table::<$target>() }
+}
+
+priv fn self_type(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Ty { std.meta.push_ty(mut b, .Named { def: s.target, args: [] }) }
+
+priv fn body_of(name: str, body: std.meta.Expr) -> std.meta.ImplFn { std.meta.ImplFn { name: name.clone(), overflow: .Default, body } }
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+priv fn header(s: std.meta.Schema) -> (str, str) fails { std.meta.Refused } {
+    let attrs = std.meta.def_attrs(s, s.target)
+    let table = std.meta.attr_str(attrs, "table", "")?
+    if table.is_empty() { fail refused("", "Row needs @pgkit.core.Row(table: \"...\") above the struct") }
+    (std.meta.attr_str(attrs, "schema", "public")?, table)
+}
+
+priv fn planned(s: std.meta.Schema) -> Vec<Planned> fails { std.meta.Refused } {
+    let std.meta.DefShape.Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else {
+        fail refused("", "a table row is a struct that is not linear")
+    }
+    let out: Vec<Planned> = []
+    for field in fields {
+        let inner = option_of(s, field.ty)
+        let column = std.meta.attr_str(field.attrs, "column", field.name)?
+        if out.any({ c => c.column == column }) { fail refused(field.name, "two fields hold the column $column") }
+        let defaulted = std.meta.attr_bool(field.attrs, "default")?
+        let generated = std.meta.attr_bool(field.attrs, "generated")?
+        if defaulted && generated { fail refused(field.name, "a generated column has no default") }
+        out.push(Planned {
+            field: field.clone()
+            column
+            value: inner ?? field.ty
+            nullable: inner.is_some()
+            key: std.meta.attr_int(field.attrs, "key", 0)?
+            defaulted
+            generated
+        })
+    }
+    out
+}
+
+priv fn key_order(columns: Vec<Planned>) -> Vec<Planned> fails { std.meta.Refused } {
+    let out: Vec<Planned> = []
+    let marked = columns.filter { c => c.key != 0 }
+    for place in 1..marked.len().to_i64() + 1 {
+        for c in marked { if c.key == place { out.push(c.clone()) } }
+        if out.len().to_i64() != place { fail refused(marked[0].field.name, "the key fields must be numbered 1, 2 and so on, each number once") }
+    }
+    out
+}
+
+priv fn option_of(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    let .Named { def, args } = std.meta.ty_node(s, ty) else { return .None }
+    let info = std.meta.def_info(s, def)
+    if info.path != "std.Option" && info.generic_path != "std.Option" { return .None }
+    if args.len() == 1 { .Some(args[0]) } else if info.type_args.len() == 1 { .Some(info.type_args[0]) } else { .None }
+}
+
+priv const OBJECT_FIELDS: u64 = 50
+
+pub fn derive_json_names(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let names: Vec<std.meta.Expr> = []
+    for (_, name) in json_fields(s)? { names.push(quote { $name }) }
+    if names.len() > OBJECT_FIELDS { fail refused("", "json_build_object takes at most $OBJECT_FIELDS fields") }
+    let body: std.meta.Expr = quote { [..$names] }
+    std.meta.emit(b, [body_of("json_names", body)])
+}
+
+pub fn derive_column_names(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let names: Vec<std.meta.Expr> = []
+    for c in planned(s)? { names.push(quote { $(c.column) }) }
+    let names_body: std.meta.Expr = quote { [..$names] }
+    let make = std.meta.declared_use(s, "pgkit.core.object_of")?
+    let me = self_type(mut b, s)
+    let alias = std.meta.param(mut b, 0)
+    let body: std.meta.Expr = quote { $make::<$me>($alias) }
+    let text = std.meta.push_ty(mut b, .Str)
+    std.meta.items(b, [
+        .Impl { trait_def: s.trait_def, self_type: me, fns: [body_of("column_names", names_body)] },
+        .Fn { name: "${std.meta.def_info(s, s.target).name}.object", params: [text_param("alias", text)], return_type: text, needs: [], overflow: .Default, body },
+    ])
+}
+
+pub fn derive_recordset(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let sql_type = std.meta.declared_use(s, "pgkit.core.SqlType")?
+    let make = std.meta.declared_use(s, "pgkit.core.recordset_of")?
+    let names: Vec<std.meta.Expr> = []
+    let types: Vec<std.meta.Expr> = []
+    for (field, name) in json_fields(s)? {
+        names.push(quote { $name })
+        let value = option_of(s, field.ty) ?? field.ty
+        types.push(quote { $sql_type.sql_type::<$value>() })
+    }
+    let source = std.meta.param(mut b, 0)
+    let alias = std.meta.param(mut b, 1)
+    let body: std.meta.Expr = quote { $make([..$names], [..$types], $source, $alias) }
+    let text = std.meta.push_ty(mut b, .Str)
+    std.meta.items(b, [
+        .Fn {
+            name: "${std.meta.def_info(s, s.target).name}.recordset"
+            params: [text_param("source", text), text_param("alias", text)]
+            return_type: text
+            needs: []
+            overflow: .Default
+            body
+        },
+    ])
+}
+
+pub fn derive_sql_type(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let attrs = std.meta.def_attrs(s, s.target)
+    if std.meta.attr_bool(attrs, "transparent")? { fail refused("", "a transparent type needs an impl of SqlType that names the type of what it holds") }
+    let tagged = !std.meta.attr_str(attrs, "tag", "")?.is_empty()
+    let written: str = match std.meta.def_info(s, s.target).shape {
+        .Enum { variants, .. } => if !tagged && !variants.any({ v => v.fields.len() > 0 }) { "text" } else { "jsonb" }
+        _ => "jsonb"
+    }
+    let body: std.meta.Expr = quote { $written }
+    std.meta.emit(b, [body_of("sql_type", body)])
+}
+
+priv fn text_param(name: str, text: std.meta.Ty) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty: text, convention: .Read, attrs: [], refined: .None }
+}
+
+priv fn json_fields(s: std.meta.Schema) -> Vec<(std.meta.Field, str)> fails { std.meta.Refused } {
+    let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else { fail refused("", "a record is a struct that is not linear") }
+    let attrs = std.meta.def_attrs(s, s.target)
+    if !std.meta.attr_str(attrs, "rename_all", "")?.is_empty() { fail refused("", "rename_all is not read here, so put rename on each field") }
+    if std.meta.attr_bool(attrs, "transparent")? { fail refused("", "a transparent type has no field names in JSON") }
+    let out: Vec<(std.meta.Field, str)> = []
+    for field in fields {
+        if std.meta.attr_bool(field.attrs, "flatten")? { fail refused(field.name, "a flattened field has no name of its own in JSON") }
+        out.push((field.clone(), std.meta.attr_str(field.attrs, "rename", field.name)?))
+    }
+    out
+}

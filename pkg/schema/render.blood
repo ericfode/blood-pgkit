@@ -11,7 +11,6 @@ pub fn render(tables: Vec<Table>, lines: Vec<str>, namespace_name: str) -> str f
     out.push("    ]\n}\n")
     for table in tables {
         push_row(mut out, table)
-        if has_defaults(table) { push_new(mut out, table) }
     }
     out
 }
@@ -54,7 +53,7 @@ priv fn refuse_clashes(tables: Vec<Table>) fails { Clash } {
     for table in tables {
         let fields: Set<str> = Set.new()
         let name = type_name(table)
-        if !types.insert(name.clone()) || (has_defaults(table) && !types.insert("New$name")) { fail Clash { name } }
+        if !types.insert(name.clone()) || (has_new(table) && !types.insert("New$name")) { fail Clash { name } }
         for column in table.columns {
             if !fields.insert(field_name(column.name)) { fail Clash { name: "${table.name}.${column.name}" } }
         }
@@ -62,75 +61,35 @@ priv fn refuse_clashes(tables: Vec<Table>) fails { Clash } {
 }
 
 priv fn push_row(mut out: str, table: Table) {
-    let name = type_name(table)
-    out.push("\n${derives(table)}\npub struct $name {\n")
-    for c in table.columns { out.push("    pub ${field_name(c.name)}: ${if c.nullable { "std.Option<${value_type(c)}>" } else { value_type(c) }}\n") }
-    out.push("}\n\nimpl pgkit.core.Row for $name {\n    fn table() -> pgkit.core.TableDef {\n        pgkit.core.TableDef {\n")
-    out.push("            schema: ${plain_text(table.schema)}\n            name: ${plain_text(table.name)}\n            columns: [\n")
-    for c in table.columns { out.push("                pgkit.core.ColumnDef { name: ${plain_text(c.name)}${if c.generated { ", generated: true" } else { "" }} },\n") }
-    out.push("            ]\n            key: [${std.text.join(table.key.map { k => plain_text(k) }, ", ")}]\n        }\n    }\n")
-    out.push("    fn read(cells: [std.Option<str>]) -> Self fails { pgkit.core.BadCell } {\n        $name {\n")
-    let at: u64 = 0
+    let header: Vec<str> = []
+    if table.schema != "public" { header.push("schema: ${plain_text(table.schema)}") }
+    header.push("table: ${plain_text(table.name)}")
+    out.push("\n@derive(${derives(table)})\n@pgkit.core.Row(${std.text.join(header, ", ")})\npub struct ${type_name(table)} {\n")
     for c in table.columns {
-        let kind: str = if c.nullable { "optional" } else { "required" }
-        out.push("            ${field_name(c.name)}: pgkit.core.$kind<${value_type(c)}>(cells, $at, ${plain_text(c.name)})?\n")
-        at += 1
-    }
-    out.push("        }\n    }\n}\n")
-    push_insert(mut out, name, table, false)
-    if !table.key.is_empty() { push_key(mut out, name, table) }
-}
-
-priv fn push_new(mut out: str, table: Table) {
-    let name = "New${type_name(table)}"
-    out.push("\n${derives(table)}\npub struct $name {\n")
-    for c in table.columns {
-        if c.generated { continue }
-        let kind: str = if c.defaulted { "std.Option<${value_type(c)}> = .None" } else if c.nullable { "std.Option<${value_type(c)}>" } else { value_type(c) }
-        out.push("    pub ${field_name(c.name)}: $kind\n")
+        let marks = column_marks(table, c)
+        if !marks.is_empty() { out.push("    @pgkit.core.Row(${std.text.join(marks, ", ")})\n") }
+        out.push("    pub ${field_name(c.name)}: ${if c.nullable { "std.Option<${value_type(c)}>" } else { value_type(c) }}\n")
     }
     out.push("}\n")
-    push_insert(mut out, name, table, true)
 }
 
-priv fn push_insert(mut out: str, name: str, table: Table, is_new: bool) {
-    out.push("\nimpl pgkit.core.Insert for $name {\n    fn into_table() -> pgkit.core.TableDef { pgkit.core.Row.table<${type_name(table)}>() }\n")
-    out.push("    fn cells(x: Self) -> std.Vec<pgkit.core.Cell> {\n        [\n")
-    for c in table.columns {
-        let field = field_name(c.name)
-        let made: str = if c.generated {
-            ".Default"
-        } else if is_new && c.defaulted {
-            "pgkit.core.defaulted(x.$field)"
-        } else if c.nullable {
-            "pgkit.core.nullable(x.$field)"
-        } else {
-            "pgkit.core.given(x.$field)"
-        }
-        out.push("            $made,\n")
-    }
-    out.push("        ]\n    }\n}\n")
+priv fn column_marks(table: Table, c: Column) -> Vec<str> {
+    let marks: Vec<str> = []
+    for at in 0u64..table.key.len() { if table.key[at] == c.name { marks.push("key: ${at + 1}") } }
+    if field_name(c.name) != c.name && field_name(c.name) != "r#${c.name}" { marks.push("column: ${plain_text(c.name)}") }
+    if c.generated { marks.push("generated: true") } else if c.defaulted { marks.push("default: true") }
+    marks
 }
 
-priv fn push_key(mut out: str, name: str, table: Table) {
-    let params: Vec<str> = []
-    let cells: Vec<str> = []
-    for key in table.key {
-        for c in table.columns {
-            if c.name != key { continue }
-            params.push("${field_name(c.name)}: ${value_type(c)}")
-            cells.push("pgkit.core.Column.to_cell(${field_name(c.name)})")
-        }
-    }
-    out.push("\npub fn $name.key(${std.text.join(params, ", ")}) -> pgkit.core.Key<$name> {\n")
-    out.push("    pgkit.core.Key { cells: [${std.text.join(cells, ", ")}] }\n}\n")
-}
-
-priv fn has_defaults(table: Table) -> bool { table.columns.any { c => c.defaulted } }
+priv fn has_new(table: Table) -> bool { table.columns.any { c => c.defaulted || c.generated } }
 
 priv fn derives(table: Table) -> str {
-    let holds_json = table.columns.any { c => base_type(c.base) == "std.json.Value" }
-    if holds_json { "@derive(Eq)" } else { "@derive(Eq, Show)" }
+    let traits: Vec<str> = ["Eq"]
+    if !table.columns.any({ c => base_type(c.base) == "std.json.Value" }) { traits.push("Show") }
+    traits.push("pgkit.core.Row")
+    if !table.key.is_empty() { traits.push("pgkit.core.Keyed") }
+    if has_new(table) { traits.push("pgkit.core.New") }
+    std.text.join(traits, ", ")
 }
 
 priv fn value_type(c: Column) -> str {

@@ -5,7 +5,7 @@ PostgreSQL for [Blood](https://github.com/anomalyco/blood) programs, on top of B
 | Package | Holds | Entry points |
 |---|---|---|
 | `pgkit` | clock, files, network, random | `open`, `Session.query`, `Session.exec`, `Session.script`, `transact`, `settle`, `Pool.with`, `Pool.transact`, `listen`, `Listener.next`, `Session.select`, `find`, `insert`, `insert_new`, `insert_all`, `upsert_all`, `check_schema` |
-| `pgkit.core` | nothing | `Limits`, `judge_reply`, `judge_status`, `after_settled`, `Feed`, `Row`, `Insert`, `Column` |
+| `pgkit.core` | nothing | `Limits`, `judge_reply`, `judge_status`, `after_settled`, `Feed`, `Column`, and the derives `Row`, `Keyed`, `New`, `Object`, `Recordset`, `SqlType` |
 | `pgkit.schema` | nothing | `render`: Blood source for a set of tables |
 | `pgkit.generate` | as `pgkit.scratch`, and standard output | program that turns a schema file into Blood types |
 | `pgkit.scratch` | clock, environment, files, network, processes | `start`, `Server.stop`: a throwaway PostgreSQL 19 in Docker for tests |
@@ -15,8 +15,8 @@ Your package lists `pg` because parameters and errors are its types, and `pgkit.
 
 ```blood
 deps: [
-    Dep { name: "pgkit", source: .Git { url: "https://github.com/ericfode/blood-pgkit.git", tag: "v0.1.0", path: "pkg/pgkit" }, caps: [.Clock, .Fs, .Net, .Random] }
-    Dep { name: "pgkit.core", source: .Git { url: "https://github.com/ericfode/blood-pgkit.git", tag: "v0.1.0", path: "pkg/core" }, caps: [] }
+    Dep { name: "pgkit", source: .Git { url: "https://github.com/ericfode/blood-pgkit.git", tag: "v0.2.0", path: "pkg/pgkit" }, caps: [.Clock, .Fs, .Net, .Random] }
+    Dep { name: "pgkit.core", source: .Git { url: "https://github.com/ericfode/blood-pgkit.git", tag: "v0.2.0", path: "pkg/core" }, caps: [] }
     Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
 ]
 grants: [
@@ -70,11 +70,49 @@ let recent = s.select<app.tables.Note>("WHERE t.at_ms > $$1 ORDER BY t.id", [pgk
 let differences = s.check_schema(app.tables.schema_lines())?
 ```
 
-- Each table becomes a struct. A table with defaults also gets a `New` struct, where `.None` in such a column means the default. Generated columns are read and never written.
+- Each table becomes a struct with its facts as attributes. The compiler writes the rest from it: `Row` reads and inserts it, `Keyed` gives `Note.key`, and `New` gives `NewNote`, where `.None` in a column with a default means the default. Generated columns are read and never written.
 - `insert_all` sends every row in one COPY. `upsert_all` replaces rows that have the same key. Each does all of its work or none. Called inside `transact`, they are part of that transaction.
 - `insert_new` answers whether the row was new.
 - `numeric` stays exact text. JSON numbers keep their digits. `timestamptz` holds microseconds, for years 1677 to 2262. A type the library does not know is read as text.
 - `check_schema` compares tables, columns, constraints, indexes, triggers, functions, views, sequences, types and row policies. It leaves out partitions, owners, grants and anything an extension made. Generate with the same major version of PostgreSQL that you run, because the wording of definitions differs between versions.
+
+The generated file holds only declarations, and you can write one by hand:
+
+```blood
+@derive(Eq, Show, pgkit.core.Row, pgkit.core.Keyed, pgkit.core.New)
+@pgkit.core.Row(table: "note")
+pub struct Note {
+    @pgkit.core.Row(key: 1, default: true)
+    pub id: i64
+    pub body: str
+    @pgkit.core.Row(column: "At ms", default: true)
+    pub at_ms: i64
+}
+```
+
+## Lists inside your own SQL
+
+A query stays SQL. The lists in it that repeat a type come from the type, so a new field needs no second edit.
+
+```blood
+@derive(std.Json, pgkit.core.Object, pgkit.core.Recordset)
+pub struct Draft {
+    @std.Json(rename: "noteId")
+    @pgkit.core.Row(column: "id")
+    pub note_id: i64
+    pub body: str
+}
+
+let read = "SELECT ${Draft.object("n")}::text FROM note n"
+let keep = "${pgkit.core.insert_into<Note>("n")} SELECT d.\"noteId\", d.body, 0 FROM ${Draft.recordset("$$1::jsonb", "d")}
+    ${pgkit.core.or_replace<Note>()}"
+```
+
+- `Draft.object("n")` is `json_build_object('noteId', "n"."id", 'body', "n"."body")`. An empty alias gives bare column names.
+- `Draft.recordset("$$1::jsonb", "d")` is `jsonb_to_recordset($$1::jsonb) AS "d" ("noteId" bigint, "body" text)`. Lists, maps and records arrive as `jsonb`. Put `@derive(pgkit.core.SqlType)` on your own types inside such a record.
+- `insert_into<Note>`, `written_from<Note>` and `or_replace<Note>` give the insert with its columns, the same columns of an alias, and `ON CONFLICT (key) DO UPDATE SET` for every other column.
+
+From 0.1 to 0.2, generate your tables again. Calls stay the same. The generated structs now need `pgkit.core` at the same tag.
 
 `bash gate.sh` runs everything. It needs Blood 0.0.19 and Docker.
 
