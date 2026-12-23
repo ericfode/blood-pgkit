@@ -1,0 +1,46 @@
+namespace pgkit.core
+
+@deriver(derive_json_names, attr_owner: std.Json, uses: [Vec])
+pub trait JsonNames { fn json_names() -> Vec<str> }
+
+@deriver(derive_column_names, attr_owner: Row, outputs: ["default", "fn {T}.object"], uses: [Vec, object_of])
+pub trait ColumnNames { fn column_names() -> Vec<str> }
+
+@deriver(expand_derives: [JsonNames, ColumnNames])
+pub trait Object {}
+
+@deriver(derive_recordset, attr_owner: std.Json, outputs: ["fn {T}.recordset"], uses: [SqlType, recordset_of])
+pub trait Recordset {}
+
+@deriver(derive_sql_type, attr_owner: std.Json)
+pub trait SqlType { fn sql_type() -> str }
+
+impl SqlType for str { fn sql_type() -> str { "text" } }
+impl SqlType for bool { fn sql_type() -> str { "boolean" } }
+impl SqlType for i8 { fn sql_type() -> str { "smallint" } }
+impl SqlType for i16 { fn sql_type() -> str { "smallint" } }
+impl SqlType for i32 { fn sql_type() -> str { "integer" } }
+impl SqlType for i64 { fn sql_type() -> str { "bigint" } }
+impl SqlType for u8 { fn sql_type() -> str { "smallint" } }
+impl SqlType for u16 { fn sql_type() -> str { "integer" } }
+impl SqlType for u32 { fn sql_type() -> str { "bigint" } }
+impl SqlType for u64 { fn sql_type() -> str { "numeric" } }
+impl SqlType for f64 { fn sql_type() -> str { "double precision" } }
+impl SqlType for std.json.Number { fn sql_type() -> str { "numeric" } }
+impl SqlType for std.json.Value { fn sql_type() -> str { "jsonb" } }
+impl<T> SqlType for Vec<T> { fn sql_type() -> str { "jsonb" } }
+impl<V> SqlType for Map<str, V> { fn sql_type() -> str { "jsonb" } }
+
+pub fn object_of<T: JsonNames + ColumnNames>(alias: str) -> str {
+    let names = JsonNames.json_names<T>()
+    let columns = ColumnNames.column_names<T>()
+    let parts: Vec<str> = []
+    for i in 0u64..names.len() { parts.push("'${names[i].replace("'", "''")}', ${column_of(alias, columns[i])}") }
+    "json_build_object(${std.text.join(parts, ", ")})"
+}
+
+pub fn recordset_of(names: Vec<str>, types: Vec<str>, source: str, alias: str) -> str {
+    let parts: Vec<str> = []
+    for i in 0u64..names.len() { parts.push("${quote(names[i])} ${types[i]}") }
+    "jsonb_to_recordset($source) AS ${quote(alias)} (${std.text.join(parts, ", ")})"
+}

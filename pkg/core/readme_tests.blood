@@ -1,0 +1,26 @@
+namespace pgkit.core.readme
+
+@derive(Eq, Show, pgkit.core.Row, pgkit.core.Keyed, pgkit.core.New)
+@pgkit.core.Row(table: "note")
+pub struct Note {
+    @pgkit.core.Row(key: 1, default: true)
+    pub id: i64
+    pub body: str
+    @pgkit.core.Row(column: "At ms", default: true)
+    pub at_ms: i64
+}
+
+@derive(std.Json, pgkit.core.Object, pgkit.core.Recordset)
+pub struct Draft {
+    @std.Json(rename: "noteId")
+    @pgkit.core.Row(column: "id")
+    pub note_id: i64
+    pub body: str
+}
+
+test "the README's types give the text that it shows" {
+    assert Draft.object("n") == "json_build_object('noteId', \"n\".\"id\", 'body', \"n\".\"body\")"
+    assert Draft.recordset("$$1::jsonb", "d") == "jsonb_to_recordset($$1::jsonb) AS \"d\" (\"noteId\" bigint, \"body\" text)"
+    assert pgkit.core.or_replace<Note>() == "ON CONFLICT (\"id\") DO UPDATE SET \"body\" = excluded.\"body\", \"At ms\" = excluded.\"At ms\""
+    assert NewNote { body: "a" } == NewNote { id: .None, body: "a", at_ms: .None }
+}

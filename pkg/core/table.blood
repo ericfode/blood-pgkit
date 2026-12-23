@@ -22,16 +22,45 @@ pub trait Insert {
     fn cells(x: Self) -> Vec<Cell>
 }
 
+pub struct ColumnAttrs {
+    pub schema: str = "public"
+    pub table: str = ""
+    pub column: str = ""
+    pub key: i64 = 0
+    pub default: bool = false
+    pub generated: bool = false
+}
+
+@deriver(
+    derive_row,
+    attrs: ColumnAttrs,
+    outputs: ["default", "impl pgkit.core.Insert for {T}"],
+    uses: [TableDef, ColumnDef, Cell, Insert, Option, required, optional, given, nullable],
+)
 pub trait Row {
     fn table() -> TableDef
     fn read(cells: [Option<str>]) -> Self fails { BadCell }
 }
+
+@deriver(derive_keyed, attr_owner: Row, outputs: ["fn {T}.key"], uses: [Key, Column, key_of])
+pub trait Keyed {}
+
+@deriver(
+    derive_new,
+    attr_owner: Row,
+    outputs: ["struct New{T}", "impl pgkit.core.Insert for New{T}"],
+    forward_derives: ["New{T}"],
+    uses: [TableDef, Cell, Insert, Row, Option, given, nullable, defaulted],
+)
+pub trait New {}
 
 @derive(Eq, Show)
 pub struct Key<R> {
     pub cells: Vec<str>
     pub of: Option<R> = .None
 }
+
+pub fn key_of<R>(cells: Vec<str>) -> Key<R> { Key { cells: cells.clone() } }
 
 pub fn given<T: Column>(value: T) -> Cell { .Text(Column.to_cell(value)) }
 
@@ -115,3 +144,18 @@ pub fn push_copy_line(mut out: str, t: TableDef, cells: [Cell]) {
 }
 
 priv fn listed(items: Vec<str>) -> str { std.text.join(items, ", ") }
+
+pub fn insert_into<R: Row>(alias: str) -> str {
+    let t = Row.table<R>()
+    let named: str = if alias.is_empty() { "" } else { " AS ${quote(alias)}" }
+    "INSERT INTO ${t.quoted()}$named (${t.written()})"
+}
+
+pub fn written_from<R: Row>(alias: str) -> str {
+    let t = Row.table<R>()
+    listed(t.columns.filter { c => !c.generated }.map { c => column_of(alias, c.name) })
+}
+
+pub fn or_replace<R: Row>() -> str { replace_sql(Row.table<R>()) }
+
+fn column_of(alias: str, name: str) -> str { if alias.is_empty() { quote(name) } else { "${quote(alias)}.${quote(name)}" } }

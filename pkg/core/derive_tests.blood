@@ -1,0 +1,65 @@
+namespace pgkit.core
+
+@derive(Eq, Show, Row, Keyed, New)
+@pgkit.core.Row(schema: "shop", table: "order_line")
+pub struct OrderLine {
+    @pgkit.core.Row(key: 2)
+    pub line: i32
+    @pgkit.core.Row(key: 1, column: "Order id")
+    pub order_id: str
+    pub note: Option<str>
+    @pgkit.core.Row(default: true)
+    pub amount: i64
+    @pgkit.core.Row(default: true)
+    pub tag: Option<str>
+    @pgkit.core.Row(generated: true)
+    pub doubled: Option<i64>
+}
+
+test "a derived row reads, writes and finds itself by its key" {
+    let row = OrderLine { line: 2, order_id: "a", note: .None, amount: 5, tag: .Some("x"), doubled: .Some(10) }
+    let read: OrderLine = Row.read([.Some("2"), .Some("a"), .None, .Some("5"), .Some("x"), .Some("10")])?
+    assert read == row
+    let table = Row.table<OrderLine>()
+    assert table.key == ["Order id", "line"]
+    assert table.columns.map { c => c.name.clone() } == ["line", "Order id", "note", "amount", "tag", "doubled"]
+    assert table.columns[5].generated
+    assert Insert.cells(row) == [.Text("2"), .Text("a"), .Null, .Text("5"), .Text("x"), .Default]
+    assert OrderLine.key("a", 2).cells == ["a", "2"]
+}
+test "a new row leaves out what the database fills in" {
+    let fresh = NewOrderLine { line: 2, order_id: "a", note: .Some("n") }
+    assert Insert.cells(fresh) == [.Text("2"), .Text("a"), .Text("n"), .Default, .Default, .Default]
+    assert Insert.into_table<NewOrderLine>() == Row.table<OrderLine>()
+}
+
+@derive(Eq, std.Json, SqlType)
+pub enum Mood { Calm, Busy }
+
+@derive(Eq, std.Json, SqlType)
+pub enum Shape { Dot, Box { side: i64 } }
+
+@derive(Eq, std.Json, Object, Recordset)
+pub struct Reading {
+    @std.Json(rename: "takenAt")
+    @pgkit.core.Row(column: "taken_ms")
+    pub at: i64
+    pub mood: Mood
+    pub shape: Shape
+    pub note: Option<str>
+    pub tags: Vec<str>
+    @std.Json(rename: "it's")
+    pub raw: std.json.Value
+}
+
+test "a record gives its JSON list and its column list" {
+    assert Reading.object("a") == "json_build_object('takenAt', \"a\".\"taken_ms\", 'mood', \"a\".\"mood\", 'shape', \"a\".\"shape\", 'note', \"a\".\"note\", 'tags', \"a\".\"tags\", 'it''s', \"a\".\"raw\")"
+    assert Reading.object("").starts_with("json_build_object('takenAt', \"taken_ms\", ")
+    assert Reading.recordset("$$1::jsonb", "g") == "jsonb_to_recordset($$1::jsonb) AS \"g\" (\"takenAt\" bigint, \"mood\" text, \"shape\" jsonb, \"note\" text, \"tags\" jsonb, \"it's\" jsonb)"
+}
+
+test "a table gives the parts of an insert that replaces" {
+    assert insert_into<OrderLine>("o") == "INSERT INTO \"shop\".\"order_line\" AS \"o\" (\"line\", \"Order id\", \"note\", \"amount\", \"tag\")"
+    assert written_from<OrderLine>("g") == "\"g\".\"line\", \"g\".\"Order id\", \"g\".\"note\", \"g\".\"amount\", \"g\".\"tag\""
+    assert or_replace<OrderLine>().starts_with("ON CONFLICT (\"Order id\", \"line\") DO UPDATE SET \"note\" = excluded.\"note\", ")
+}
