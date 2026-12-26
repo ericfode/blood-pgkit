@@ -16,15 +16,30 @@ pub fn transact<T>(
     options: pg.TxOptions,
     body: (mut Session) -> T from { body } fails E,
 ) -> Outcome<T> needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+    let result: Result<Outcome<T>, pg.Error> = transact_result(mut s, options) { mut tx => .Ok(body(mut tx)?) }?
+    match move result {
+        .Ok(outcome) => outcome,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn transact_result<T, B>(
+    mut s: Session,
+    options: pg.TxOptions,
+    body: (mut Session) -> Result<T, B> from { body } fails E,
+) -> Result<Outcome<T>, B> needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
     let xid = begin(mut s, options)?
     let finished = false
     defer { if !finished { abandon(mut s) } }
-    let value = body(mut s)?
+    let value = match move body(mut s)? {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(move reason),
+    }
     let verdict = commit(mut s, options.read_only)?
     finished = true
     match verdict {
-        .Committed => .Committed(move value),
-        _ => .InDoubt { value: move value, doubt: Doubt { xid, history: s.history.clone() } },
+        .Committed => .Ok(.Committed(move value)),
+        _ => .Ok(.InDoubt { value: move value, doubt: Doubt { xid, history: s.history.clone() } }),
     }
 }
 

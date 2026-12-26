@@ -74,6 +74,25 @@ test "a refused order of commits is repeated until it holds" {
     }
 }
 
+test "a refused body rolls back and returns its own error without repeating the write" {
+    provide { std.sys.Host } {
+        let server = pgkit.scratch.start(.{})?
+        defer server.stop()
+        let _ = server.sql("CREATE TABLE t(v int); INSERT INTO t VALUES (7)")?
+        let p = pgkit.Pool.new(pgkit.live.fixture.target(server), .{ max_size: 1 })?
+        defer p.close()
+        let runs: u64 = 0
+        let refused: Result<pgkit.Outcome<str>, str> = p.transact(.{}, pgkit.Retries.standard()?) { mut tx =>
+            runs += 1
+            let previous = add(mut tx, "1") ?? "no row"
+            .Err("refused the change from $previous")
+        }?
+        assert refused is .Err(reason) && reason == "refused the change from 7"
+        assert runs == 1
+        assert p.with { mut s => pgkit.live.fixture.one(s.query("SELECT v::text FROM t", [])?) }? == "7"
+    }
+}
+
 test "a line lost at COMMIT is settled, and the work is done exactly once" {
     let state = std.sync.Shared.new_mutex<pgkit.live.fixture.Cut>(.Never)
     defer std.sync.Shared.release_mutex(move state)
