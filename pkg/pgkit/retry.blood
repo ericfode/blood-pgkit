@@ -37,8 +37,6 @@ priv enum Attempt<T, E> {
     WroteNothing { stop: Stop<E>, next: pgkit.core.Next }
 }
 
-priv struct Halted {}
-
 priv fn halt<T, E>(move stop: Stop<E>) -> Result<Outcome<T>, E> fails { pg.Error } {
     match move stop {
         .Server(e) => fail e,
@@ -54,26 +52,19 @@ priv fn attempt<T, E>(
     match move p.lease()? {
         .Err(error) => .WroteNothing { next: if is_unreachable(error) { .Replay } else { .Report }, stop: .Server(error) },
         .Ok(lease) => {
-            let held: Option<E> = .None
-            let result: Result<Outcome<T>, pg.Error> = try {
-                .Ok(transact(mut lease.session, options) { mut tx =>
-                    match move body(mut tx) {
-                        .Ok(value) => value,
-                        .Err(e) => {
-                            held = .Some(move e)
-                            fail Halted {}
-                        },
-                    }
-                }?)
+            let result: Result<Outcome<T>, Stop<E>> = try {
+                match move transact_result(mut lease.session, options, body)? {
+                    .Ok(outcome) => .Ok(move outcome),
+                    .Err(reason) => .Err(.Body(move reason)),
+                }
             } catch {
-                Halted {} => .Err(.Closed),
-                e => .Err(e),
+                e => .Err(.Server(e)),
             }
             let next = pgkit.core.after_failure(lease.session.trouble, lease.session.is_usable())
             p.give(move lease)
             match move result {
                 .Ok(outcome) => .Finished(move outcome),
-                .Err(error) => .WroteNothing { stop: if move held is .Some(e) { .Body(move e) } else { .Server(error) }, next },
+                .Err(stop) => .WroteNothing { stop: move stop, next },
             }
         },
     }
