@@ -1,5 +1,7 @@
 # blood-pgkit
 
+[![BloodPkg](https://bloodpkg.org/badge/ericfode/blood-pgkit.svg)](https://bloodpkg.org/pkg/ericfode/blood-pgkit/)
+
 PostgreSQL for [Blood](https://github.com/anomalyco/blood) programs, on top of Blood's own `pg` client.
 
 | Package | Holds | Entry points |
